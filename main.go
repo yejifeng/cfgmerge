@@ -459,6 +459,12 @@ func printPreview(path string, maxLines int) {
 		return
 	}
 	if !isPlainTextFile(path) {
+		// 符号链接已在上方处理；这里若非普通文件则是 FIFO/设备等特殊文件，
+		// 只标注类型、不读内容（避免阻塞在无写者的 FIFO 上）
+		if info != nil && !info.Mode().IsRegular() {
+			fmt.Printf("[Special file] mode %s, content not read\n", info.Mode().String())
+			return
+		}
 		sum, hashErr := sha256File(path)
 		size := int64(0)
 		if info != nil {
@@ -684,16 +690,16 @@ func copyEntry(src, dst string, info fs.FileInfo) error {
 			return err
 		}
 		// 备份链接本身的同时，把链接目标的当前内容快照到 <备份路径>.content，
-		// 避免目标文件日后变化导致备份失真（读取失败如悬空链接则跳过快照）
+		// 避免目标文件日后变化导致备份失真；目标缺失或指向特殊文件（如 /dev/zero）时跳过快照
+		tinfo, serr := os.Stat(src)
+		if serr != nil || !tinfo.Mode().IsRegular() {
+			return nil
+		}
 		content, rerr := os.ReadFile(src)
 		if rerr != nil {
 			return nil
 		}
-		mode := fs.FileMode(0600)
-		if tinfo, serr := os.Stat(src); serr == nil {
-			mode = tinfo.Mode().Perm()
-		}
-		if werr := os.WriteFile(dst+".content", content, mode); werr != nil {
+		if werr := os.WriteFile(dst+".content", content, tinfo.Mode().Perm()); werr != nil {
 			fmt.Fprintf(os.Stderr, "  -> Warning: failed to snapshot symlink target content: %v\n", werr)
 		}
 		return nil

@@ -156,7 +156,9 @@ func TestIsPlainTextFile(t *testing.T) {
 	}
 
 	linkFile := filepath.Join(tmpDir, "link.txt")
-	_ = os.Symlink(utf8XML, linkFile)
+	if err := os.Symlink(utf8XML, linkFile); err != nil {
+		t.Fatal(err)
+	}
 
 	if !isPlainTextFile(emptyFile) {
 		t.Errorf("expected empty file to be treated as plain text")
@@ -630,6 +632,14 @@ func TestSpecialFilesDoNotBlockOrClobber(t *testing.T) {
 	})
 	if !strings.Contains(out, "special file") {
 		t.Errorf("expected special-file notice in hash info, got:\n%s", out)
+	}
+
+	// 预览阶段同样不得阻塞或读取特殊文件
+	previewOut := captureStdout(t, func() {
+		printPreview(fifoPath, 20)
+	})
+	if !strings.Contains(previewOut, "[Special file]") {
+		t.Errorf("expected special-file notice in preview, got:\n%s", previewOut)
 	}
 
 	// 安装到 FIFO 目标：备份阶段拒绝特殊文件，不阻塞、不破坏
