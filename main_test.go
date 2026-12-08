@@ -73,6 +73,7 @@ func setMaxSnapBytesForTest(t *testing.T, limit int64) {
 }
 
 // withStdin 在 fn 执行期间临时替换 os.Stdin 为预设输入管道，并在结束后恢复。
+// 输入写入放在独立 goroutine，避免输入超过管道缓冲容量时在 fn 执行前阻塞。
 func withStdin(t *testing.T, input string, fn func()) {
 	t.Helper()
 	r, w, err := os.Pipe()
@@ -83,16 +84,18 @@ func withStdin(t *testing.T, input string, fn func()) {
 	os.Stdin = r
 	t.Cleanup(func() {
 		os.Stdin = orig
+		_ = w.Close()
 		_ = r.Close()
 	})
-	if _, err := w.Write([]byte(input)); err != nil {
-		t.Fatalf("write stdin: %v", err)
-	}
-	_ = w.Close()
+	go func() {
+		_, _ = w.Write([]byte(input))
+		_ = w.Close()
+	}()
 	fn()
 }
 
 // captureFile 捕获指定 *os.File（如 &os.Stdout 或 &os.Stderr）在 fn 执行期间的输出。
+// 恢复逻辑同时挂到 t.Cleanup，确保 fn 内触发 t.Fatalf 时也不会污染后续测试的全局输出。
 func captureFile(t *testing.T, target **os.File, fn func()) string {
 	t.Helper()
 	orig := *target
@@ -101,6 +104,11 @@ func captureFile(t *testing.T, target **os.File, fn func()) string {
 		t.Fatalf("os.Pipe failed: %v", err)
 	}
 	*target = w
+	t.Cleanup(func() {
+		*target = orig
+		_ = w.Close()
+		_ = r.Close()
+	})
 
 	done := make(chan string, 1)
 	go func() {
@@ -166,6 +174,15 @@ var (
 	testBinPath string
 	testBinErr  error
 )
+
+// TestMain 在所有测试结束后清理 buildTestBinary 生成的临时二进制目录。
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if testBinPath != "" {
+		_ = os.RemoveAll(filepath.Dir(testBinPath))
+	}
+	os.Exit(code)
+}
 
 // buildTestBinary 编译当前包生成临时可执行二进制，供 CLI 集成测试复用。
 func buildTestBinary(t *testing.T) string {
@@ -357,6 +374,7 @@ func TestInteractivePromptsActions(t *testing.T) {
 	destDir := filepath.Join(tmpDir, "dest")
 	bakDir := filepath.Join(tmpDir, "bak")
 	session := &termSession{allTemps: make(map[string]struct{})}
+	t.Cleanup(session.removeMergeTmpDirIfEmpty)
 
 	srcNew := filepath.Join(tmpDir, "new.conf")
 	dstNew := filepath.Join(destDir, "new.conf")
@@ -418,6 +436,7 @@ func TestMergeDeclinedCleansTempFileAndKeepsDst(t *testing.T) {
 	bakDir := filepath.Join(tmpDir, "bak")
 	mustMkdir(t, destDir)
 	session := &termSession{allTemps: make(map[string]struct{})}
+	t.Cleanup(session.removeMergeTmpDirIfEmpty)
 
 	installFakeDiffTools(
 		t,
@@ -671,8 +690,8 @@ func TestSnapshotSymlinkTargetEdgeCases(t *testing.T) {
 	}
 }
 
-// TestSnapshotSymlinkTargetGrewBeyondLimit 验证快照读取过程中目标内容增长超出上限时会报错并清理快照文件。
-func TestSnapshotSymlinkTargetGrewBeyondLimit(t *testing.T) {
+// TestSnapshotSymlinkTargetOversizedPrecheck 验证目标超过快照上限时预检拒绝且不残留快照文件。
+func TestSnapshotSymlinkTargetOversizedPrecheck(t *testing.T) {
 	tmpDir := t.TempDir()
 	target := filepath.Join(tmpDir, "growing.bin")
 	mustWrite(t, target, []byte("abcd"), 0o600)
@@ -684,7 +703,7 @@ func TestSnapshotSymlinkTargetGrewBeyondLimit(t *testing.T) {
 
 	setMaxSnapBytesForTest(t, 4)
 
-	// 在写入快照期间追加字节超过上限（4 -> 6 字节），验证超限检查与残留清理。
+	// 目标内容 6 字节超过上限 4 字节，验证预检拒绝与残留清理。
 	mustWrite(t, target, []byte("abcdef"), 0o600)
 	snapPath := filepath.Join(tmpDir, "grown.snap")
 	if err := snapshotSymlinkTarget(link, snapPath); err == nil {
@@ -885,15 +904,15 @@ func TestSpecialFilesDoNotBlock(t *testing.T) {
 		t.Skipf("mkfifo unavailable: %v", err)
 	}
 
-	done := make(chan struct{})
+	resultCh := make(chan bool, 1)
 	go func() {
-		defer close(done)
-		if isPlainTextFile(fifoPath) {
-			t.Errorf("expected fifo to be rejected as plain text")
-		}
+		resultCh <- isPlainTextFile(fifoPath)
 	}()
 	select {
-	case <-done:
+	case isText := <-resultCh:
+		if isText {
+			t.Errorf("expected fifo to be rejected as plain text")
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatalf("isPlainTextFile blocked on fifo")
 	}
