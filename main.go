@@ -13,12 +13,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 )
 
 var (
@@ -48,7 +50,11 @@ func initColors() {
 	colorCyan = "\033[36m"
 }
 
-const textSampleSize = 8192
+const (
+	textSampleSize  = 8192
+	defaultTermRows = 24
+	defaultTermCols = 80
+)
 
 // diffBin/sdiffBin 优先使用绝对路径：本工具常以 root 运行，经 PATH 查找意味着
 // PATH 中被植入同名程序即可随 root 权限执行。仅当标准位置缺失该工具时
@@ -187,10 +193,12 @@ func main() {
 
 		if os.IsNotExist(err) {
 			changed++
-			fmt.Println("==================================================================")
-			fmt.Printf("%s[NEW FILE]%s %s\n", colorGreen, colorReset, dstFile)
-			fmt.Println("------------------------------------------------------------------")
-			printPreview(srcFile)
+			pager := newLinePager(!dryRun)
+			pager.Println("==================================================================")
+			pager.Println(fmt.Sprintf("%s[NEW FILE]%s %s", colorGreen, colorReset, dstFile))
+			pager.Println("------------------------------------------------------------------")
+			printPreviewWithPager(srcFile, pager)
+			pager.Flush()
 			fmt.Println("------------------------------------------------------------------")
 
 			if dryRun {
@@ -262,10 +270,16 @@ func main() {
 			}
 		}
 
-		fmt.Printf("%s[DIFF DETECTED]%s %s\n", colorYellow, colorReset, dstFile)
-		fmt.Println("------------------------------------------------------------------")
-		showColorDiff(dstFile, srcFile)
-		fmt.Println("------------------------------------------------------------------")
+		{
+			fmt.Print("\033[1A\r\033[K") // 刚打印的顶部“===...”由下方 pager 统一纳入第一屏计数
+			pager := newLinePager(!dryRun)
+			pager.Println("==================================================================")
+			pager.Println(fmt.Sprintf("%s[DIFF DETECTED]%s %s", colorYellow, colorReset, dstFile))
+			pager.Println("------------------------------------------------------------------")
+			showColorDiffWithPager(dstFile, srcFile, pager)
+			pager.Flush()
+			fmt.Println("------------------------------------------------------------------")
+		}
 
 		if dryRun {
 			fmt.Printf("%s[DRY-RUN] Content differs; pending merge or overwrite -> %s%s\n", colorCyan, dstFile, colorReset)
@@ -284,7 +298,7 @@ func main() {
 				mergedTmp, ok := runSdiffMerge(dstFile, srcFile)
 				if ok {
 					fmt.Println("--- Merged Result Preview ---")
-					showColorDiff(dstFile, mergedTmp)
+					showColorDiff(dstFile, mergedTmp, !dryRun)
 					confirm := strings.ToLower(promptAction("Install merged file? [y/n] > "))
 					if confirm == "y" {
 						// mergedTmp 全程保持 0600：安装权限由 installFile 经 copyRegularFile 设置，
@@ -303,7 +317,7 @@ func main() {
 					cleanupPendingMerge()
 				}
 			case "d":
-				showColorDiff(dstFile, srcFile)
+				showColorDiff(dstFile, srcFile, !dryRun)
 			case "s", "":
 				fmt.Println("  -> Skipped")
 				goto nextFile
@@ -326,6 +340,229 @@ func main() {
 	} else {
 		fmt.Printf("Done: scanned %d file(s), found %d change(s).\n", total, changed)
 	}
+}
+
+// ============================================================================
+// 分屏输出（按空格显示下一屏，自适应终端宽度折行，无回滚、无上一页）
+// ============================================================================
+
+type winsize struct {
+	Row    uint16
+	Col    uint16
+	Xpixel uint16
+	Ypixel uint16
+}
+
+func isCharDevice(f *os.File) bool {
+	info, err := f.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
+func getTerminalSize() (rows int, cols int) {
+	rows, cols = defaultTermRows, defaultTermCols
+	var ws winsize
+	_, _, errno := syscall.Syscall(
+		syscall.SYS_IOCTL,
+		os.Stdout.Fd(),
+		uintptr(syscall.TIOCGWINSZ),
+		uintptr(unsafe.Pointer(&ws)),
+	)
+	if errno == 0 {
+		if ws.Row > 2 {
+			rows = int(ws.Row)
+		}
+		if ws.Col > 0 {
+			cols = int(ws.Col)
+		}
+	}
+	return rows, cols
+}
+
+func getTerminalRows() int {
+	rows, _ := getTerminalSize()
+	return rows
+}
+
+func termiosIoctlGet() uintptr {
+	if runtime.GOOS == "linux" {
+		return 0x5401 // TCGETS
+	}
+	return syscall.TIOCGETA
+}
+
+func termiosIoctlSet() uintptr {
+	if runtime.GOOS == "linux" {
+		return 0x5402 // TCSETS
+	}
+	return syscall.TIOCSETA
+}
+
+// isWideRune 判断字符在终端中是否通常占 2 列显示宽度（CJK 全角等）
+func isWideRune(r rune) bool {
+	if r < 0x1100 {
+		return false
+	}
+	return (r >= 0x1100 && r <= 0x115F) ||
+		r == 0x2329 || r == 0x232A ||
+		(r >= 0x2E80 && r <= 0x303E) ||
+		(r >= 0x3040 && r <= 0xA4CF && r != 0x303F) ||
+		(r >= 0xAC00 && r <= 0xD7A3) ||
+		(r >= 0xF900 && r <= 0xFAFF) ||
+		(r >= 0xFE10 && r <= 0xFE19) ||
+		(r >= 0xFE30 && r <= 0xFE6F) ||
+		(r >= 0xFF00 && r <= 0xFF60) ||
+		(r >= 0xFFE0 && r <= 0xFFE6) ||
+		(r >= 0x20000 && r <= 0x3FFFD)
+}
+
+// lineRows 剔除 ANSI CSI 转义序列后，按终端真实列宽计算超长行折行占用的行数（至少 1 行）
+func lineRows(s string, width int) int {
+	if width <= 0 {
+		width = defaultTermCols
+	}
+	col := 0
+	inEsc := false
+	inCSI := false
+	for _, r := range s {
+		if inCSI {
+			// CSI 终止字节在 0x40..0x7E（如 'm'）
+			if r >= '@' && r <= '~' {
+				inCSI = false
+			}
+			continue
+		}
+		if inEsc {
+			inEsc = false
+			if r == '[' {
+				inCSI = true
+			}
+			continue
+		}
+		if r == '\033' {
+			inEsc = true
+			continue
+		}
+		if r == '\t' {
+			col += 8 - (col % 8)
+			continue
+		}
+		if isWideRune(r) {
+			if col > 0 && col%width == width-1 {
+				col++
+			}
+			col += 2
+		} else {
+			col++
+		}
+	}
+	if col == 0 {
+		return 1
+	}
+	return (col + width - 1) / width
+}
+
+// waitForSpace 将 stdin 临时设为无缓冲单字符模式，仅当按下空格键时返回；
+// 不回滚、不支持上一页，确保终端状态在返回前完整恢复。
+func waitForSpace() {
+	fd := os.Stdin.Fd()
+	var orig syscall.Termios
+	if _, _, errno := syscall.Syscall6(syscall.SYS_IOCTL, fd, termiosIoctlGet(), uintptr(unsafe.Pointer(&orig)), 0, 0, 0); errno != 0 {
+		var b [1]byte
+		for {
+			n, err := os.Stdin.Read(b[:])
+			if err != nil {
+				cleanupPendingMerge()
+				fmt.Println("\nInput stream closed (EOF), aborting.")
+				os.Exit(1)
+			}
+			if n > 0 && b[0] == ' ' {
+				return
+			}
+		}
+	}
+
+	raw := orig
+	raw.Lflag &^= syscall.ECHO | syscall.ICANON
+	raw.Cc[syscall.VMIN] = 1
+	raw.Cc[syscall.VTIME] = 0
+	_, _, _ = syscall.Syscall6(syscall.SYS_IOCTL, fd, termiosIoctlSet(), uintptr(unsafe.Pointer(&raw)), 0, 0, 0)
+	defer func() {
+		_, _, _ = syscall.Syscall6(syscall.SYS_IOCTL, fd, termiosIoctlSet(), uintptr(unsafe.Pointer(&orig)), 0, 0, 0)
+	}()
+
+	var buf [1]byte
+	for {
+		n, err := os.Stdin.Read(buf[:])
+		if err != nil {
+			_, _, _ = syscall.Syscall6(syscall.SYS_IOCTL, fd, termiosIoctlSet(), uintptr(unsafe.Pointer(&orig)), 0, 0, 0)
+			cleanupPendingMerge()
+			fmt.Println("\nInput stream closed (EOF), aborting.")
+			os.Exit(1)
+		}
+		if n == 0 {
+			continue
+		}
+		switch buf[0] {
+		case ' ':
+			return
+		case 0x03, 0x04: // Ctrl+C / Ctrl+D
+			_, _, _ = syscall.Syscall6(syscall.SYS_IOCTL, fd, termiosIoctlSet(), uintptr(unsafe.Pointer(&orig)), 0, 0, 0)
+			cleanupPendingMerge()
+			fmt.Println("\nAborted.")
+			os.Exit(1)
+		}
+	}
+}
+
+// linePager 自适应终端宽度与高度，按折行累计占用行数，满一屏且仍有后续行时等待空格翻页
+type linePager struct {
+	enabled    bool
+	linesShown int
+	pending    string
+	hasPending bool
+}
+
+func newLinePager(enable bool) *linePager {
+	return &linePager{
+		enabled: enable && isCharDevice(os.Stdout) && isCharDevice(os.Stdin),
+	}
+}
+
+func (p *linePager) emitLine(line string) {
+	rows, cols := getTerminalSize()
+	pageSize := rows - 2
+	if pageSize < 5 {
+		pageSize = 5
+	}
+	need := lineRows(line, cols)
+	if p.linesShown > 0 && p.linesShown+need > pageSize {
+		fmt.Printf("%s-- More -- (Press SPACE for next page)%s", colorCyan, colorReset)
+		waitForSpace()
+		fmt.Print("\r\033[K")
+		p.linesShown = 0
+	}
+	fmt.Println(line)
+	p.linesShown += need
+}
+
+func (p *linePager) Println(line string) {
+	if !p.enabled {
+		fmt.Println(line)
+		return
+	}
+	if p.hasPending {
+		p.emitLine(p.pending)
+	}
+	p.pending = line
+	p.hasPending = true
+}
+
+func (p *linePager) Flush() {
+	if !p.enabled || !p.hasPending {
+		return
+	}
+	p.emitLine(p.pending)
+	p.hasPending = false
 }
 
 // pendingMergeTmp 记录尚未安装/清理的 sdiff 合并临时文件；输入流关闭（EOF）强制
@@ -579,22 +816,28 @@ func printHashInfo(label, path string) {
 	}
 }
 
-func printPreview(path string) {
+func printPreview(path string, enablePager bool) {
+	pager := newLinePager(enablePager)
+	printPreviewWithPager(path, pager)
+	pager.Flush()
+}
+
+func printPreviewWithPager(path string, pager *linePager) {
 	info, err := os.Lstat(path)
 	if err == nil && info.Mode()&os.ModeSymlink != 0 {
 		target, terr := os.Readlink(path)
 		if terr != nil {
-			fmt.Printf("[Symlink] (unreadable target: %v)\n", terr)
+			pager.Println(fmt.Sprintf("[Symlink] (unreadable target: %v)", terr))
 			return
 		}
-		fmt.Printf("[Symlink] -> %s\n", sanitizeText(target))
+		pager.Println(fmt.Sprintf("[Symlink] -> %s", sanitizeText(target)))
 		return
 	}
 	if !isPlainTextFile(path) {
 		// 符号链接已在上方处理；这里若非普通文件则是 FIFO/设备等特殊文件，
 		// 只标注类型、不读内容（避免阻塞在无写者的 FIFO 上）
 		if info != nil && !info.Mode().IsRegular() {
-			fmt.Printf("[Special file] mode %s, content not read\n", info.Mode().String())
+			pager.Println(fmt.Sprintf("[Special file] mode %s, content not read", info.Mode().String()))
 			return
 		}
 		sum, hashErr := sha256File(path)
@@ -602,19 +845,19 @@ func printPreview(path string) {
 		if info != nil {
 			size = info.Size()
 		}
-		fmt.Println("[Binary file]")
-		fmt.Printf("  size   : %d\n", size)
+		pager.Println("[Binary file]")
+		pager.Println(fmt.Sprintf("  size   : %d", size))
 		if hashErr != nil {
-			fmt.Printf("  sha256 : error (%v)\n", hashErr)
+			pager.Println(fmt.Sprintf("  sha256 : error (%v)", hashErr))
 		} else {
-			fmt.Printf("  sha256 : %s\n", sum)
+			pager.Println(fmt.Sprintf("  sha256 : %s", sum))
 		}
 		return
 	}
 
 	f, err := openRegularFile(path)
 	if err != nil {
-		fmt.Printf("  (preview unavailable: %v)\n", err)
+		pager.Println(fmt.Sprintf("  (preview unavailable: %v)", err))
 		return
 	}
 	defer f.Close()
@@ -623,10 +866,10 @@ func printPreview(path string) {
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
-		fmt.Println(sanitizeText(scanner.Text()))
+		pager.Println(sanitizeText(scanner.Text()))
 	}
 	if err := scanner.Err(); err != nil {
-		fmt.Printf("  (preview error: %v)\n", err)
+		pager.Println(fmt.Sprintf("  (preview error: %v)", err))
 	}
 }
 
@@ -697,7 +940,13 @@ func isSameContent(src, dst string, dstLstat fs.FileInfo) bool {
 	}
 }
 
-func showColorDiff(oldFile, newFile string) {
+func showColorDiff(oldFile, newFile string, enablePager bool) {
+	pager := newLinePager(enablePager)
+	showColorDiffWithPager(oldFile, newFile, pager)
+	pager.Flush()
+}
+
+func showColorDiffWithPager(oldFile, newFile string, pager *linePager) {
 	cmd := exec.Command(diffBin, "-u", "--", oldFile, newFile)
 	var stderrBuf bytes.Buffer
 	cmd.Stderr = &stderrBuf
@@ -710,6 +959,7 @@ func showColorDiff(oldFile, newFile string) {
 		fmt.Fprintf(os.Stderr, "Error running diff (%s vs %s): %v\n", sanitizeText(oldFile), sanitizeText(newFile), err)
 		return
 	}
+
 	// 流式逐行处理：超大文本差异（如数百 MB 日志全量不同）不再全量缓冲进内存
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
@@ -717,17 +967,18 @@ func showColorDiff(oldFile, newFile string) {
 		line := sanitizeText(scanner.Text())
 		switch {
 		case strings.HasPrefix(line, "---"), strings.HasPrefix(line, "+++"):
-			fmt.Printf("%s%s%s\n", colorCyan, line, colorReset)
+			pager.Println(colorCyan + line + colorReset)
 		case strings.HasPrefix(line, "-"):
-			fmt.Printf("%s%s%s\n", colorRed, line, colorReset)
+			pager.Println(colorRed + line + colorReset)
 		case strings.HasPrefix(line, "+"):
-			fmt.Printf("%s%s%s\n", colorGreen, line, colorReset)
+			pager.Println(colorGreen + line + colorReset)
 		default:
-			fmt.Println(line)
+			pager.Println(line)
 		}
 	}
+
 	if err := scanner.Err(); err != nil {
-		fmt.Printf("  (diff output truncated: %v)\n", err)
+		pager.Println(fmt.Sprintf("  (diff output truncated: %v)", err))
 		// scanner 中断后必须排空管道，否则 diff 写满管道会阻塞，Wait 将死锁
 		if _, err := io.Copy(io.Discard, stdout); err != nil {
 			fmt.Fprintf(os.Stderr, "Error draining diff output: %v\n", err)
@@ -738,13 +989,13 @@ func showColorDiff(oldFile, newFile string) {
 		if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 1 {
 			fmt.Fprintf(os.Stderr, "Error running diff (%s vs %s): %v\n", sanitizeText(oldFile), sanitizeText(newFile), err)
 			if stderrBuf.Len() > 0 {
-				fmt.Println(sanitizeText(stderrBuf.String()))
+				pager.Println(sanitizeText(stderrBuf.String()))
 			}
 			return
 		}
 	}
 	if stderrBuf.Len() > 0 {
-		fmt.Println(sanitizeText(stderrBuf.String()))
+		pager.Println(sanitizeText(stderrBuf.String()))
 	}
 }
 

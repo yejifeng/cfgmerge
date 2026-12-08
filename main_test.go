@@ -82,7 +82,7 @@ func TestShowColorDiffMissingDiffBinary(t *testing.T) {
 	t.Cleanup(func() { diffBin = oldBin })
 
 	errOut := captureStderr(t, func() {
-		showColorDiff("/nonexistent/old.conf", "/nonexistent/new.conf")
+		showColorDiff("/nonexistent/old.conf", "/nonexistent/new.conf", false)
 	})
 	if !strings.Contains(errOut, "Error running diff") {
 		t.Errorf("expected diff execution failure to be reported, got: %q", errOut)
@@ -314,7 +314,7 @@ func TestBinaryComparisonAndPreviewFormat(t *testing.T) {
 	}
 
 	previewOut := captureStdout(t, func() {
-		printPreview(srcFile)
+		printPreview(srcFile, false)
 	})
 	for _, want := range []string{
 		"[Binary file]",
@@ -643,7 +643,7 @@ func TestSpecialFilesDoNotBlockOrClobber(t *testing.T) {
 
 	// 预览阶段同样不得阻塞或读取特殊文件
 	previewOut := captureStdout(t, func() {
-		printPreview(fifoPath)
+		printPreview(fifoPath, false)
 	})
 	if !strings.Contains(previewOut, "[Special file]") {
 		t.Errorf("expected special-file notice in preview, got:\n%s", previewOut)
@@ -874,7 +874,7 @@ func TestPrintPreviewSymlink(t *testing.T) {
 	}
 
 	out := captureStdout(t, func() {
-		printPreview(link)
+		printPreview(link, false)
 	})
 	if !strings.Contains(out, "[Symlink] -> "+target) {
 		t.Errorf("expected symlink preview, got:\n%s", out)
@@ -1310,7 +1310,7 @@ func TestPrintPreviewSanitizesEscapeSequences(t *testing.T) {
 	}
 
 	out := captureStdout(t, func() {
-		printPreview(file)
+		printPreview(file, false)
 	})
 	if strings.ContainsRune(out, '\u009b') {
 		t.Errorf("preview output contains raw C1 control character, got: %q", out)
@@ -1334,7 +1334,7 @@ func TestPrintPreviewShowsFullTextFile(t *testing.T) {
 	}
 
 	out := captureStdout(t, func() {
-		printPreview(file)
+		printPreview(file, false)
 	})
 	for i := 1; i <= totalLines; i++ {
 		want := fmt.Sprintf("line-%03d", i)
@@ -1342,6 +1342,38 @@ func TestPrintPreviewShowsFullTextFile(t *testing.T) {
 			t.Errorf("expected preview to contain %q, got:\n%s", want, out)
 			break
 		}
+	}
+}
+
+func TestLineRowsAndPagerWrapping(t *testing.T) {
+	// ANSI 颜色序列不占可见列宽
+	colored := "\033[32m12345678\033[0m"
+	if got := lineRows(colored, 8); got != 1 {
+		t.Errorf("expected colored 8-char line to take 1 row at width 8, got %d", got)
+	}
+
+	// 超长 ASCII 行按宽度折行计入多行
+	if got := lineRows("123456789", 8); got != 2 {
+		t.Errorf("expected 9-char line at width 8 to take 2 rows, got %d", got)
+	}
+
+	// CJK 全角字符占 2 列，4 个全角字符在 8 列宽下占 1 行，5 个占 2 行
+	if got := lineRows("中文配置", 8); got != 1 {
+		t.Errorf("expected 4 wide runes at width 8 to take 1 row, got %d", got)
+	}
+	if got := lineRows("中文配置项", 8); got != 2 {
+		t.Errorf("expected 5 wide runes at width 8 to take 2 rows, got %d", got)
+	}
+
+	// 非终端（管道）时 enabled 为 false，直接输出不阻塞
+	p := newLinePager(true)
+	out := captureStdout(t, func() {
+		p.Println("header-1")
+		p.Println("header-2")
+		p.Flush()
+	})
+	if !strings.Contains(out, "header-1\nheader-2\n") {
+		t.Errorf("expected non-TTY pager to print lines directly, got:\n%s", out)
 	}
 }
 
@@ -1449,7 +1481,7 @@ func TestShowColorDiffErrorPathSanitizesOutput(t *testing.T) {
 	t.Cleanup(func() { diffBin = oldBin })
 
 	out := captureStdout(t, func() {
-		showColorDiff("/nonexistent/old.conf", "/nonexistent/new.conf")
+		showColorDiff("/nonexistent/old.conf", "/nonexistent/new.conf", false)
 	})
 	if strings.ContainsRune(out, '\u009b') {
 		t.Errorf("diff error output contains raw C1 control character, got: %q", out)
