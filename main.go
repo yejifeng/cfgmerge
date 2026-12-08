@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"io"
@@ -14,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 var (
@@ -29,6 +32,8 @@ const (
 	colorYellow = "\033[33m"
 	colorCyan   = "\033[36m"
 )
+
+const textSampleSize = 8192
 
 func main() {
 	var dryRun bool
@@ -110,6 +115,8 @@ func main() {
 	for _, rel := range relPaths {
 		srcFile := filepath.Join(stagedDir, rel)
 		dstFile := filepath.Join(destRoot, rel)
+		isBinary := !isPlainTextFile(srcFile) || !isPlainTextFile(dstFile)
+
 
 		dstLstat, err := os.Lstat(dstFile)
 
@@ -156,6 +163,40 @@ func main() {
 
 		changed++
 		fmt.Println("==================================================================")
+		if isBinary {
+			fmt.Printf("%s[BINARY DIFF DETECTED]%s %s\n", colorYellow, colorReset, dstFile)
+			fmt.Println("------------------------------------------------------------------")
+			printBinaryComparison(dstFile, srcFile)
+			fmt.Println("------------------------------------------------------------------")
+
+			if dryRun {
+				fmt.Printf("%s[DRY-RUN] Binary SHA256 differs; pending overwrite -> %s%s\n", colorCyan, dstFile, colorReset)
+				continue
+			}
+
+			for {
+				fmt.Print("Action: [i]nstall overwrite  [h]ash again  [s]kip  [q]uit > ")
+				ans := readInput(reader)
+				switch strings.ToLower(ans) {
+				case "i":
+					if err := installFile(srcFile, dstFile, backupRoot); err != nil {
+						fmt.Fprintf(os.Stderr, "  -> Update failed: %v\n", err)
+					}
+					goto nextFile
+				case "h":
+					printBinaryComparison(dstFile, srcFile)
+				case "s", "":
+					fmt.Println("  -> Skipped")
+					goto nextFile
+				case "q":
+					fmt.Println("Aborted.")
+					return
+				default:
+					fmt.Println("Invalid input. Please enter i, h, s, or q.")
+				}
+			}
+		}
+
 		fmt.Printf("%s[DIFF DETECTED]%s %s\n", colorYellow, colorReset, dstFile)
 		fmt.Println("------------------------------------------------------------------")
 		showColorDiff(dstFile, srcFile)
@@ -223,6 +264,125 @@ func readInput(r *bufio.Reader) string {
 	return strings.TrimSpace(line)
 }
 
+func isPlainTextFile(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return false
+	}
+
+	// 空文件视为纯文本
+	if info.Size() == 0 {
+		return true
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	buf := make([]byte, textSampleSize)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return false
+	}
+	sample := buf[:n]
+
+	// 跳过 UTF-8 BOM（EF BB BF）
+	if bytes.HasPrefix(sample, []byte{0xEF, 0xBB, 0xBF}) {
+		sample = sample[3:]
+	}
+
+	// 出现 NUL 字节通常意味着二进制文件
+	if bytes.IndexByte(sample, 0x00) != -1 {
+		return false
+	}
+
+	// 常见纯文本 / XML / 配置后缀：只要不含 NUL 且没有过多异常控制字节，就按文本处理
+	ext := strings.ToLower(filepath.Ext(path))
+	switch ext {
+	case ".xml", ".svg", ".html", ".htm", ".xhtml", ".plist",
+		".json", ".jsonl", ".yaml", ".yml", ".toml",
+		".ini", ".conf", ".cfg", ".properties", ".env",
+		".txt", ".md", ".rst", ".csv", ".tsv", ".log",
+		".sh", ".bash", ".zsh", ".fish", ".ps1", ".bat", ".cmd":
+		return !hasAbnormalControlChars(sample)
+	}
+
+	// 其他文件：检查 UTF-8 有效性（截断末尾不完整的 UTF-8 字符）
+	checkSlice := sample
+	if len(checkSlice) > 0 && !utf8.FullRune(checkSlice) {
+		for i := 1; i < utf8.UTFMax && i <= len(checkSlice); i++ {
+			if utf8.RuneStart(checkSlice[len(checkSlice)-i]) {
+				checkSlice = checkSlice[:len(checkSlice)-i]
+				break
+			}
+		}
+	}
+	if !utf8.Valid(checkSlice) {
+		return false
+	}
+
+	return !hasAbnormalControlChars(checkSlice)
+}
+
+func hasAbnormalControlChars(data []byte) bool {
+	for _, b := range data {
+		// 允许 \t (0x09), \n (0x0A), \f (0x0C), \r (0x0D)
+		// 拒绝 0x00..0x08、0x0B、0x0E..0x1F（DEL 0x7F 视情况可保留或拒绝）
+		if b < 0x20 && b != '\t' && b != '\n' && b != '\f' && b != '\r' {
+			return true
+		}
+	}
+	return false
+}
+
+func sha256File(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func printBinaryComparison(dstFile, srcFile string) {
+	dstHash, dstErr := sha256File(dstFile)
+	srcHash, srcErr := sha256File(srcFile)
+
+	dstInfo, _ := os.Stat(dstFile)
+	srcInfo, _ := os.Stat(srcFile)
+
+	var dstSize, srcSize int64 = -1, -1
+	if dstInfo != nil {
+		dstSize = dstInfo.Size()
+	}
+	if srcInfo != nil {
+		srcSize = srcInfo.Size()
+	}
+
+	fmt.Printf("Destination (%s):\n", dstFile)
+	fmt.Printf("  size   : %d\n", dstSize)
+	if dstErr != nil {
+		fmt.Printf("  sha256 : error (%v)\n", dstErr)
+	} else {
+		fmt.Printf("  sha256 : %s\n", dstHash)
+	}
+
+	fmt.Printf("Staged      (%s):\n", srcFile)
+	fmt.Printf("  size   : %d\n", srcSize)
+	if srcErr != nil {
+		fmt.Printf("  sha256 : error (%v)\n", srcErr)
+	} else {
+		fmt.Printf("  sha256 : %s\n", srcHash)
+	}
+}
+
 func printPreview(path string, maxLines int) {
 	info, err := os.Lstat(path)
 	if err == nil && info.Mode()&os.ModeSymlink != 0 {
@@ -230,6 +390,22 @@ func printPreview(path string, maxLines int) {
 		fmt.Printf("[Symlink] -> %s\n", target)
 		return
 	}
+	if !isPlainTextFile(path) {
+		sum, hashErr := sha256File(path)
+		size := int64(0)
+		if info != nil {
+			size = info.Size()
+		}
+		fmt.Println("[Binary file]")
+		fmt.Printf("  size   : %d\n", size)
+		if hashErr != nil {
+			fmt.Printf("  sha256 : error (%v)\n", hashErr)
+		} else {
+			fmt.Printf("  sha256 : %s\n", sum)
+		}
+		return
+	}
+
 	f, err := os.Open(path)
 	if err != nil {
 		return
@@ -257,6 +433,19 @@ func isSameContent(src, dst string, dstLstat fs.FileInfo) bool {
 		t2, _ := os.Readlink(dst)
 		return t1 == t2
 	}
+
+	if !isPlainTextFile(src) || !isPlainTextFile(dst) {
+		if srcLstat.Size() != dstLstat.Size() {
+			return false
+		}
+		srcHash, err1 := sha256File(src)
+		dstHash, err2 := sha256File(dst)
+		if err1 != nil || err2 != nil {
+			return false
+		}
+		return srcHash == dstHash
+	}
+
 	if srcLstat.Size() != dstLstat.Size() {
 		return false
 	}

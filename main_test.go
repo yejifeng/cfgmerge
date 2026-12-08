@@ -1,12 +1,98 @@
 package main
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe failed: %v", err)
+	}
+	os.Stdout = w
+
+	fn()
+
+	_ = w.Close()
+	os.Stdout = orig
+
+	var buf bytes.Buffer
+	if _, err := io.Copy(&buf, r); err != nil {
+		t.Fatalf("read stdout failed: %v", err)
+	}
+	_ = r.Close()
+	return buf.String()
+}
+
+func TestIsPlainTextFile(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	emptyFile := filepath.Join(tmpDir, "empty.txt")
+	if err := os.WriteFile(emptyFile, []byte{}, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	utf8XML := filepath.Join(tmpDir, "config.xml")
+	if err := os.WriteFile(utf8XML, []byte("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<root><item>配置</item></root>\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	bomXML := filepath.Join(tmpDir, "bom.xml")
+	bomData := append([]byte{0xEF, 0xBB, 0xBF}, []byte("<cfg>\t<k>v</k>\r\n</cfg>")...)
+	if err := os.WriteFile(bomXML, bomData, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	gbkXML := filepath.Join(tmpDir, "gbk.xml")
+	if err := os.WriteFile(gbkXML, []byte("<?xml version=\"1.0\" encoding=\"GBK\"?>\n<!-- \xd6\xd0\xce\xc4 -->\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	pngFile := filepath.Join(tmpDir, "icon.png")
+	if err := os.WriteFile(pngFile, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d}, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	nulFile := filepath.Join(tmpDir, "has_nul.conf")
+	if err := os.WriteFile(nulFile, []byte("key=val\x00rest"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	linkFile := filepath.Join(tmpDir, "link.txt")
+	_ = os.Symlink(utf8XML, linkFile)
+
+	if !isPlainTextFile(emptyFile) {
+		t.Errorf("expected empty file to be treated as plain text")
+	}
+	if !isPlainTextFile(utf8XML) {
+		t.Errorf("expected UTF-8 XML file to be treated as plain text")
+	}
+	if !isPlainTextFile(bomXML) {
+		t.Errorf("expected UTF-8 BOM XML file to be treated as plain text")
+	}
+	if !isPlainTextFile(gbkXML) {
+		t.Errorf("expected GBK XML file to be treated as plain text")
+	}
+	if isPlainTextFile(pngFile) {
+		t.Errorf("expected PNG file to be treated as binary")
+	}
+	if isPlainTextFile(nulFile) {
+		t.Errorf("expected file containing NUL byte to be treated as binary")
+	}
+	if isPlainTextFile(linkFile) {
+		t.Errorf("expected symlink to return false from isPlainTextFile")
+	}
+}
 
 func TestIsSameContent(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -45,6 +131,24 @@ func TestIsSameContent(t *testing.T) {
 		t.Errorf("expected different-size files to return false")
 	}
 
+	// Binary files: identical SHA-256 vs different SHA-256
+	binSame1 := filepath.Join(tmpDir, "bin_same_1.dat")
+	binSame2 := filepath.Join(tmpDir, "bin_same_2.dat")
+	binDiff := filepath.Join(tmpDir, "bin_diff.dat")
+	_ = os.WriteFile(binSame1, []byte{0x00, 0x10, 0x20, 0x30, 0x80}, 0644)
+	_ = os.WriteFile(binSame2, []byte{0x00, 0x10, 0x20, 0x30, 0x80}, 0644)
+	_ = os.WriteFile(binDiff, []byte{0x00, 0x10, 0x20, 0x30, 0x81}, 0644)
+
+	infoBinSame2, _ := os.Lstat(binSame2)
+	infoBinDiff, _ := os.Lstat(binDiff)
+
+	if !isSameContent(binSame1, binSame2, infoBinSame2) {
+		t.Errorf("expected binary files with identical sha256 to return true")
+	}
+	if isSameContent(binSame1, binDiff, infoBinDiff) {
+		t.Errorf("expected binary files with different sha256 to return false")
+	}
+
 	// Symlink comparison
 	link1 := filepath.Join(tmpDir, "link1")
 	link2 := filepath.Join(tmpDir, "link2")
@@ -64,6 +168,49 @@ func TestIsSameContent(t *testing.T) {
 	}
 	if isSameContent(fileA, link1, infoLink2) {
 		t.Errorf("expected regular file vs symlink to return false")
+	}
+}
+
+func TestBinaryComparisonAndPreviewFormat(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	dstData := []byte{0x89, 0x50, 0x4e, 0x47, 0x00, 0x01}
+	srcData := []byte{0x89, 0x50, 0x4e, 0x47, 0x00, 0x02, 0x03}
+
+	dstFile := filepath.Join(tmpDir, "dst.png")
+	srcFile := filepath.Join(tmpDir, "src.png")
+	_ = os.WriteFile(dstFile, dstData, 0644)
+	_ = os.WriteFile(srcFile, srcData, 0644)
+
+	dstHash := sha256.Sum256(dstData)
+	srcHash := sha256.Sum256(srcData)
+
+	out := captureStdout(t, func() {
+		printBinaryComparison(dstFile, srcFile)
+	})
+
+	for _, want := range []string{
+		"  size   : 6",
+		"  sha256 : " + hex.EncodeToString(dstHash[:]),
+		"  size   : 7",
+		"  sha256 : " + hex.EncodeToString(srcHash[:]),
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected binary comparison output to contain %q, got:\n%s", want, out)
+		}
+	}
+
+	previewOut := captureStdout(t, func() {
+		printPreview(srcFile, 20)
+	})
+	for _, want := range []string{
+		"[Binary file]",
+		"  size   : 7",
+		"  sha256 : " + hex.EncodeToString(srcHash[:]),
+	} {
+		if !strings.Contains(previewOut, want) {
+			t.Errorf("expected binary preview output to contain %q, got:\n%s", want, previewOut)
+		}
 	}
 }
 
@@ -202,7 +349,8 @@ func TestDryRunCLIIntegration(t *testing.T) {
 	// 1) ignored .git and .DS_Store files
 	// 2) an identical file (should be skipped silently)
 	// 3) a modified file (should trigger DIFF DETECTED)
-	// 4) a brand new file (should trigger NEW FILE)
+	// 4) a modified binary file (should trigger BINARY DIFF DETECTED)
+	// 5) a brand new file (should trigger NEW FILE)
 	_ = os.MkdirAll(filepath.Join(stagedDir, ".git"), 0755)
 	_ = os.WriteFile(filepath.Join(stagedDir, ".git", "config"), []byte("[core]\n"), 0644)
 	_ = os.WriteFile(filepath.Join(stagedDir, ".DS_Store"), []byte("junk"), 0644)
@@ -218,6 +366,12 @@ func TestDryRunCLIIntegration(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(stagedDir, "etc", "rc.conf"), []byte("hostname=\"web02\"\n"), 0644)
 	_ = os.WriteFile(filepath.Join(destDir, "etc", "rc.conf"), []byte("hostname=\"web01\"\n"), 0644)
 
+	// Modified binary file
+	binSrcData := []byte{0x89, 'P', 'N', 'G', 0x00, 0x02}
+	binDstData := []byte{0x89, 'P', 'N', 'G', 0x00, 0x01}
+	_ = os.WriteFile(filepath.Join(stagedDir, "etc", "logo.png"), binSrcData, 0644)
+	_ = os.WriteFile(filepath.Join(destDir, "etc", "logo.png"), binDstData, 0644)
+
 	// New file
 	_ = os.MkdirAll(filepath.Join(stagedDir, "usr", "local", "etc"), 0755)
 	_ = os.WriteFile(filepath.Join(stagedDir, "usr", "local", "etc", "app.conf"), []byte("debug=false\n"), 0644)
@@ -230,6 +384,9 @@ func TestDryRunCLIIntegration(t *testing.T) {
 		t.Fatalf("cfgmerge --dry-run exited with error: %v\nOutput:\n%s", err, output)
 	}
 
+	binSrcHash := sha256.Sum256(binSrcData)
+	binDstHash := sha256.Sum256(binDstData)
+
 	// Verify expected CLI output markers
 	expectedMarkers := []string{
 		"[DRY-RUN mode enabled",
@@ -237,7 +394,12 @@ func TestDryRunCLIIntegration(t *testing.T) {
 		"app.conf",
 		"[DIFF DETECTED]",
 		"rc.conf",
-		"Scanned 3 file(s), found 2 new or modified item(s)",
+		"[BINARY DIFF DETECTED]",
+		"logo.png",
+		"  size   : 6",
+		"  sha256 : " + hex.EncodeToString(binDstHash[:]),
+		"  sha256 : " + hex.EncodeToString(binSrcHash[:]),
+		"Scanned 4 file(s), found 3 new or modified item(s)",
 	}
 	for _, marker := range expectedMarkers {
 		if !strings.Contains(output, marker) {
@@ -260,6 +422,10 @@ func TestDryRunCLIIntegration(t *testing.T) {
 	rcContent, err := os.ReadFile(filepath.Join(destDir, "etc", "rc.conf"))
 	if err != nil || string(rcContent) != "hostname=\"web01\"\n" {
 		t.Errorf("dry-run must not overwrite existing files on disk, got: %q", string(rcContent))
+	}
+	pngContent, err := os.ReadFile(filepath.Join(destDir, "etc", "logo.png"))
+	if err != nil || !bytes.Equal(pngContent, binDstData) {
+		t.Errorf("dry-run must not overwrite binary files on disk, got: %x", pngContent)
 	}
 }
 
@@ -284,5 +450,68 @@ func TestVersionCLIIntegration(t *testing.T) {
 				t.Errorf("expected %s output to contain %q, got: %q", flagArg, want, output)
 			}
 		}
+	}
+}
+
+func TestBinaryEdgeCases(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// 1. 含异常控制字符（如 0x01）的 XML 文件应识别为非纯文本
+	ctrlXML := filepath.Join(tmpDir, "bad_ctrl.xml")
+	if err := os.WriteFile(ctrlXML, []byte("<root>\x01</root>"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if isPlainTextFile(ctrlXML) {
+		t.Errorf("expected XML with abnormal control char 0x01 to be non-plain-text")
+	}
+
+	// 2. 纯文本与二进制混合比较应返回 false
+	txtFile := filepath.Join(tmpDir, "item.dat")
+	binFile := filepath.Join(tmpDir, "item_bin.dat")
+	if err := os.WriteFile(txtFile, []byte("hello"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(binFile, []byte("hello\x00"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	infoBin, err := os.Lstat(binFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if isSameContent(txtFile, binFile, infoBin) {
+		t.Errorf("expected plain text vs binary file to return false")
+	}
+
+	// 3. 超过 textSampleSize 的纯文本文件仍应判定为纯文本，且同内容返回 true
+	largeTextA := filepath.Join(tmpDir, "large_a.conf")
+	largeTextB := filepath.Join(tmpDir, "large_b.conf")
+	largeTextData := append(bytes.Repeat([]byte("line=ok\n"), 2000), []byte("tail=1\n")...)
+	if err := os.WriteFile(largeTextA, largeTextData, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(largeTextB, largeTextData, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if !isPlainTextFile(largeTextA) {
+		t.Errorf("expected large plain text file (> %d bytes) to be plain text", textSampleSize)
+	}
+	infoLargeB, err := os.Lstat(largeTextB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !isSameContent(largeTextA, largeTextB, infoLargeB) {
+		t.Errorf("expected identical large plain text files to return true")
+	}
+
+	// 4. 超过 textSampleSize 但采样窗口内含 NUL 的文件应识别为非纯文本
+	largeBin := filepath.Join(tmpDir, "large.bin")
+	largeBinData := append([]byte("prefix\x00"), bytes.Repeat([]byte("a"), textSampleSize+100)...)
+	if err := os.WriteFile(largeBin, largeBinData, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if isPlainTextFile(largeBin) {
+		t.Errorf("expected large binary file with NUL byte to be non-plain-text")
 	}
 }
