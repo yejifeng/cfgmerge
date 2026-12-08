@@ -91,6 +91,27 @@ func captureStderr(t *testing.T, fn func()) string {
 	return captureFile(t, &os.Stderr, fn)
 }
 
+// installFakeDiffTools 为测试注入伪造的 diff 与 sdiff 可执行脚本，并在清理时自动还原全局变量。
+func installFakeDiffTools(t *testing.T, diffBody, sdiffBody string) {
+	t.Helper()
+	fakeBin := t.TempDir()
+	oldDiff, oldSdiff := diffBin, sdiffBin
+	t.Cleanup(func() {
+		diffBin = oldDiff
+		sdiffBin = oldSdiff
+	})
+	if diffBody != "" {
+		p := filepath.Join(fakeBin, "diff")
+		mustWrite(t, p, []byte(diffBody), 0755)
+		diffBin = p
+	}
+	if sdiffBody != "" {
+		p := filepath.Join(fakeBin, "sdiff")
+		mustWrite(t, p, []byte(sdiffBody), 0755)
+		sdiffBin = p
+	}
+}
+
 var (
 	testBinOnce sync.Once
 	testBinPath string
@@ -123,7 +144,6 @@ func TestResolveToolBinWritableAndSymlinkRejected(t *testing.T) {
 
 	writableTool := filepath.Join(fakeDir, "faketool_writable")
 	mustWrite(t, writableTool, []byte("#!/bin/sh\nexit 0\n"), 0755)
-	// WriteFile 受 umask（如 0022）影响，需显式 Chmod 0775 才能测出组可写拦截
 	if err := os.Chmod(writableTool, 0775); err != nil {
 		t.Fatal(err)
 	}
@@ -202,12 +222,7 @@ func TestRunSdiffMergeMissingSdiffBinary(t *testing.T) {
 }
 
 func TestRunSdiffMergeEmptyResultIsInstallable(t *testing.T) {
-	fakeBin := t.TempDir()
-	script := filepath.Join(fakeBin, "sdiff")
-	mustWrite(t, script, []byte("#!/bin/sh\nexit 0\n"), 0755)
-	oldBin := sdiffBin
-	sdiffBin = script
-	t.Cleanup(func() { sdiffBin = oldBin })
+	installFakeDiffTools(t, "", "#!/bin/sh\nexit 0\n")
 
 	mergedTmp, ok := runSdiffMerge("/nonexistent/old.conf", "/nonexistent/new.conf", nil)
 	if !ok {
@@ -274,7 +289,7 @@ func TestInteractivePromptsActions(t *testing.T) {
 	tmpDir := t.TempDir()
 	destDir := filepath.Join(tmpDir, "dest")
 	bakDir := filepath.Join(tmpDir, "bak")
-	session := &mergeSession{}
+	session := &termSession{allTemps: make(map[string]struct{})}
 
 	srcNew := filepath.Join(tmpDir, "new.conf")
 	dstNew := filepath.Join(destDir, "new.conf")
@@ -313,18 +328,11 @@ func TestInteractivePromptsActions(t *testing.T) {
 		}
 	})
 
-	fakeBin := t.TempDir()
-	sdiffScript := filepath.Join(fakeBin, "sdiff")
-	mustWrite(t, sdiffScript, []byte("#!/bin/sh\necho 'merged=1' > \"$2\"\nexit 0\n"), 0755)
-	oldSdiff := sdiffBin
-	sdiffBin = sdiffScript
-	t.Cleanup(func() { sdiffBin = oldSdiff })
-
-	diffScript := filepath.Join(fakeBin, "diff")
-	mustWrite(t, diffScript, []byte("#!/bin/sh\necho '-old'\necho '+new'\nexit 1\n"), 0755)
-	oldDiff := diffBin
-	diffBin = diffScript
-	t.Cleanup(func() { diffBin = oldDiff })
+	installFakeDiffTools(
+		t,
+		"#!/bin/sh\necho '-old'\necho '+new'\nexit 1\n",
+		"#!/bin/sh\necho 'merged=1' > \"$2\"\nexit 0\n",
+	)
 
 	mustMkdir(t, destDir)
 	txtDst := filepath.Join(destDir, "app.conf")
@@ -339,6 +347,101 @@ func TestInteractivePromptsActions(t *testing.T) {
 	})
 	if gotMerged := string(mustRead(t, txtDst)); gotMerged != "merged=1\n" {
 		t.Errorf("expected merged content installed, got %q", gotMerged)
+	}
+}
+
+func TestMergeDeclinedCleansTempFileAndKeepsDst(t *testing.T) {
+	tmpDir := t.TempDir()
+	destDir := filepath.Join(tmpDir, "dest")
+	bakDir := filepath.Join(tmpDir, "bak")
+	mustMkdir(t, destDir)
+	session := &termSession{allTemps: make(map[string]struct{})}
+
+	installFakeDiffTools(
+		t,
+		"#!/bin/sh\necho '-old'\necho '+new'\nexit 1\n",
+		"#!/bin/sh\necho 'candidate=1' > \"$2\"\nexit 0\n",
+	)
+
+	txtDst := filepath.Join(destDir, "service.conf")
+	txtSrc := filepath.Join(tmpDir, "service.conf")
+	mustWrite(t, txtDst, []byte("keep=me\n"), 0644)
+	mustWrite(t, txtSrc, []byte("staged=1\n"), 0644)
+
+	withStdin(t, "m\nn\ns\n", func() {
+		if res := handleTextDiffPrompt(txtSrc, txtDst, destDir, bakDir, false, session); res != promptNextFile {
+			t.Errorf("expected promptNextFile after declining merge and skipping, got %v", res)
+		}
+	})
+	if session.pendingTmp != "" {
+		t.Errorf("expected pendingTmp to be cleared after declining merge, got %q", session.pendingTmp)
+	}
+	if gotDst := string(mustRead(t, txtDst)); gotDst != "keep=me\n" {
+		t.Errorf("destination file should remain untouched, got %q", gotDst)
+	}
+}
+
+func TestMergeInstallFailureDetachesTempFileAndStripsSetuid(t *testing.T) {
+	tmpDir := t.TempDir()
+	destDir := filepath.Join(tmpDir, "dest")
+	bakDir := filepath.Join(tmpDir, "bak")
+	mustMkdir(t, destDir)
+	session := &termSession{allTemps: make(map[string]struct{})}
+
+	installFakeDiffTools(
+		t,
+		"#!/bin/sh\necho '-old'\necho '+new'\nexit 1\n",
+		"#!/bin/sh\necho 'merged_retry=1' > \"$2\"\nexit 0\n",
+	)
+
+	txtDst := filepath.Join(destDir, "fail.conf")
+	txtSrc := filepath.Join(tmpDir, "fail.conf")
+	mustWrite(t, txtDst, []byte("old=1\n"), 0600)
+	_ = os.Chmod(txtDst, 0o600|os.ModeSetuid)
+	mustWrite(t, txtSrc, []byte("new=1\n"), 0644)
+
+	// 制造备份目录层级冲突：将 bakDir 设为普通文件，随后 ensureParentDir 尝试在其下创建子目录时会失败。
+	mustWrite(t, bakDir, []byte("blocking file"), 0600)
+
+	var keptTmp string
+	captureStdout(t, func() {
+		withStdin(t, "m\ny\n", func() {
+			if res := handleTextDiffPrompt(txtSrc, txtDst, destDir, bakDir, false, session); res != promptNextFile {
+				t.Errorf("expected promptNextFile when merge install fails, got %v", res)
+			}
+		})
+	})
+	if session.pendingTmp != "" {
+		t.Errorf("expected session to detach temp file on install failure, got %q", session.pendingTmp)
+	}
+	matches, err := filepath.Glob(filepath.Join(os.TempDir(), "cfgmerge.merge.*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range matches {
+		if data, rerr := os.ReadFile(p); rerr == nil && string(data) == "merged_retry=1\n" {
+			keptTmp = p
+			break
+		}
+	}
+	if keptTmp == "" {
+		t.Fatalf("expected detached merged temp file to remain on disk for retry")
+	}
+	t.Cleanup(func() { _ = os.Remove(keptTmp) })
+
+	// 修复备份阻塞文件后重试安装合并文件，验证 setuid 位已被剥离
+	_ = os.Remove(bakDir)
+	withStdin(t, "m\ny\n", func() {
+		if res := handleTextDiffPrompt(txtSrc, txtDst, destDir, bakDir, false, session); res != promptNextFile {
+			t.Fatalf("expected retry merge install to succeed, got %v", res)
+		}
+	})
+	info, err := os.Lstat(txtDst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSetuid != 0 {
+		t.Errorf("expected setuid bit stripped on merged install, got mode %v", info.Mode())
 	}
 }
 
@@ -419,6 +522,54 @@ func TestBinaryComparisonAndPreviewFormat(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("expected binary comparison output to contain %q, got:\n%s", want, out)
 		}
+	}
+}
+
+func TestSnapshotSymlinkTargetEdgeCases(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	danglingLink := filepath.Join(tmpDir, "dangling_link")
+	if err := os.Symlink(filepath.Join(tmpDir, "missing_target"), danglingLink); err != nil {
+		t.Fatal(err)
+	}
+	danglingSnap := filepath.Join(tmpDir, "dangling.snap")
+	if err := snapshotSymlinkTarget(danglingLink, danglingSnap); err != nil {
+		t.Errorf("expected dangling symlink snapshot to be skipped without error, got: %v", err)
+	}
+	if _, err := os.Lstat(danglingSnap); !os.IsNotExist(err) {
+		t.Errorf("expected no snapshot file created for dangling symlink")
+	}
+
+	targetDir := filepath.Join(tmpDir, "target_dir")
+	mustMkdir(t, targetDir)
+	dirLink := filepath.Join(tmpDir, "dir_link")
+	if err := os.Symlink(targetDir, dirLink); err != nil {
+		t.Fatal(err)
+	}
+	dirSnap := filepath.Join(tmpDir, "dir.snap")
+	if err := snapshotSymlinkTarget(dirLink, dirSnap); err != nil {
+		t.Errorf("expected directory symlink snapshot to be skipped without error, got: %v", err)
+	}
+
+	validTarget := filepath.Join(tmpDir, "valid_target")
+	mustWrite(t, validTarget, []byte("hello\n"), 0644)
+	validLink := filepath.Join(tmpDir, "valid_link")
+	if err := os.Symlink(validTarget, validLink); err != nil {
+		t.Fatal(err)
+	}
+	existingSnap := filepath.Join(tmpDir, "existing.snap")
+	mustWrite(t, existingSnap, []byte("already here"), 0600)
+	if err := snapshotSymlinkTarget(validLink, existingSnap); err == nil {
+		t.Errorf("expected error when snapshot file already exists")
+	}
+
+	oldLimit := maxSymlinkSnapBytes
+	maxSymlinkSnapBytes = 4
+	t.Cleanup(func() { maxSymlinkSnapBytes = oldLimit })
+
+	oversizedSnap := filepath.Join(tmpDir, "oversized.snap")
+	if err := snapshotSymlinkTarget(validLink, oversizedSnap); err == nil || !strings.Contains(err.Error(), "exceeds snapshot limit") {
+		t.Errorf("expected snapshot limit error for 6-byte target with limit 4, got: %v", err)
 	}
 }
 
@@ -594,6 +745,64 @@ func TestSpecialFilesDoNotBlock(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatalf("isPlainTextFile blocked on fifo")
+	}
+}
+
+func TestUnsafeNamesCollectAndSanitize(t *testing.T) {
+	if !hasUnsafeFileName("bad\x1b[31m.conf") {
+		t.Errorf("expected ANSI escape sequence to be flagged as unsafe")
+	}
+	if !hasUnsafeFileName("spoof\u202e.txt") {
+		t.Errorf("expected Unicode BiDi override character to be flagged as unsafe")
+	}
+	if hasUnsafeFileName("valid_config-01.yaml") {
+		t.Errorf("expected normal filename to be safe")
+	}
+	if err := validateRelPath("../etc/passwd"); err == nil {
+		t.Errorf("expected traversal path to fail validation")
+	}
+	if err := validateRelPath("etc/nginx/nginx.conf"); err != nil {
+		t.Errorf("expected normal relative path to pass validation: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	mustMkdir(t, filepath.Join(tmpDir, "etc"))
+	mustWrite(t, filepath.Join(tmpDir, "etc", "keep.conf"), []byte("ok=1\n"), 0644)
+	mustWrite(t, filepath.Join(tmpDir, "etc", "bad\x1b[2J.conf"), []byte("bad=1\n"), 0644)
+
+	var rels []string
+	errOut := captureStderr(t, func() {
+		var err error
+		rels, err = collectStagedFiles(tmpDir)
+		if err != nil {
+			t.Fatalf("collectStagedFiles failed: %v", err)
+		}
+	})
+	if len(rels) != 1 || rels[0] != filepath.Join("etc", "keep.conf") {
+		t.Fatalf("expected only safe file collected, got %v", rels)
+	}
+	if !strings.Contains(errOut, "control or unsafe character") {
+		t.Errorf("expected skip warning on stderr, got: %q", errOut)
+	}
+
+	sanitized := sanitizeText("a\x1b[31mb\u202ec\td\ne")
+	if strings.Contains(sanitized, "\x1b") || strings.Contains(sanitized, "\u202e") {
+		t.Errorf("expected dangerous characters to be escaped, got %q", sanitized)
+	}
+	if !strings.Contains(sanitized, "\td\ne") {
+		t.Errorf("expected tab and newline to be preserved, got %q", sanitized)
+	}
+}
+
+func TestLineRowsCalculation(t *testing.T) {
+	if got := lineRows("", 80); got != 1 {
+		t.Errorf("expected empty line to take 1 row, got %d", got)
+	}
+	if got := lineRows("\x1b[31mhello\x1b[0m", 80); got != 1 {
+		t.Errorf("expected ANSI colored short line to take 1 row, got %d", got)
+	}
+	if got := lineRows("中文测试字", 6); got != 2 {
+		t.Errorf("expected 5 wide runes in width 6 to take 2 rows, got %d", got)
 	}
 }
 
