@@ -41,7 +41,7 @@ tasks:
   test:
     desc: "Run unit and integration tests"
     cmds:
-      - go test -v ./...
+      - go test -v -race ./...
 
   build:
     desc: "Build binary for the current host platform"
