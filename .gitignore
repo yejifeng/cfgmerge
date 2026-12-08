@@ -1,2 +1,39 @@
-dist/
-demo/
+# === Go 编译产物与测试文件 ===
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
+/bin/
+/dist/
+/vendor/
+/demo/
+
+# === 环境变量与敏感密钥 (防止泄露API Key) ===
+.env
+.env.*
+*.pem
+*.key
+
+# === Claude Code 个人本地配置 (保留共享的 CLAUDE.md) ===
+CLAUDE.local.md
+.claude/settings.local.json
+
+# === IDE 与编辑器缓存 ===
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
+
+# === macOS 系统隐藏文件 ===
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
