@@ -314,7 +314,7 @@ func TestBinaryComparisonAndPreviewFormat(t *testing.T) {
 	}
 
 	previewOut := captureStdout(t, func() {
-		printPreview(srcFile, 20)
+		printPreview(srcFile)
 	})
 	for _, want := range []string{
 		"[Binary file]",
@@ -643,7 +643,7 @@ func TestSpecialFilesDoNotBlockOrClobber(t *testing.T) {
 
 	// 预览阶段同样不得阻塞或读取特殊文件
 	previewOut := captureStdout(t, func() {
-		printPreview(fifoPath, 20)
+		printPreview(fifoPath)
 	})
 	if !strings.Contains(previewOut, "[Special file]") {
 		t.Errorf("expected special-file notice in preview, got:\n%s", previewOut)
@@ -874,7 +874,7 @@ func TestPrintPreviewSymlink(t *testing.T) {
 	}
 
 	out := captureStdout(t, func() {
-		printPreview(link, 20)
+		printPreview(link)
 	})
 	if !strings.Contains(out, "[Symlink] -> "+target) {
 		t.Errorf("expected symlink preview, got:\n%s", out)
@@ -1310,13 +1310,38 @@ func TestPrintPreviewSanitizesEscapeSequences(t *testing.T) {
 	}
 
 	out := captureStdout(t, func() {
-		printPreview(file, 20)
+		printPreview(file)
 	})
 	if strings.ContainsRune(out, '\u009b') {
 		t.Errorf("preview output contains raw C1 control character, got: %q", out)
 	}
 	if !strings.Contains(out, `\x9B[2Jhidden`) {
 		t.Errorf("expected escape sequence rendered as visible text, got: %q", out)
+	}
+}
+
+func TestPrintPreviewShowsFullTextFile(t *testing.T) {
+	tmpDir := t.TempDir()
+	file := filepath.Join(tmpDir, "large.conf")
+
+	const totalLines = 50
+	var b strings.Builder
+	for i := 1; i <= totalLines; i++ {
+		fmt.Fprintf(&b, "line-%03d\n", i)
+	}
+	if err := os.WriteFile(file, []byte(b.String()), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	out := captureStdout(t, func() {
+		printPreview(file)
+	})
+	for i := 1; i <= totalLines; i++ {
+		want := fmt.Sprintf("line-%03d", i)
+		if !strings.Contains(out, want) {
+			t.Errorf("expected preview to contain %q, got:\n%s", want, out)
+			break
+		}
 	}
 }
 

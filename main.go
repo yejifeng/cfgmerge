@@ -190,7 +190,7 @@ func main() {
 			fmt.Println("==================================================================")
 			fmt.Printf("%s[NEW FILE]%s %s\n", colorGreen, colorReset, dstFile)
 			fmt.Println("------------------------------------------------------------------")
-			printPreview(srcFile, 20)
+			printPreview(srcFile)
 			fmt.Println("------------------------------------------------------------------")
 
 			if dryRun {
@@ -579,7 +579,7 @@ func printHashInfo(label, path string) {
 	}
 }
 
-func printPreview(path string, maxLines int) {
+func printPreview(path string) {
 	info, err := os.Lstat(path)
 	if err == nil && info.Mode()&os.ModeSymlink != 0 {
 		target, terr := os.Readlink(path)
@@ -622,13 +622,11 @@ func printPreview(path string, maxLines int) {
 	// 单行上限放宽到 1MB，避免压缩 JSON/base64 等超长行让预览静默输出为空
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	count := 0
-	for count < maxLines && scanner.Scan() {
+	for scanner.Scan() {
 		fmt.Println(sanitizeText(scanner.Text()))
-		count++
 	}
 	if err := scanner.Err(); err != nil {
-		fmt.Printf("  (preview truncated: %v)\n", err)
+		fmt.Printf("  (preview error: %v)\n", err)
 	}
 }
 
