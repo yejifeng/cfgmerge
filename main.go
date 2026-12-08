@@ -53,20 +53,21 @@ func initColors() {
 }
 
 const (
-	textSampleSize      = 64 * 1024      // 大文件单次抽样读取大小，平衡局部异常检测与内存占用
-	fullTextCheckMax    = 1024 * 1024    // 小于等于 1MB 的文件执行完整字节与 UTF-8 校验
-	largeTextStrideStep = 128 * 1024     // 超过 1MB 的文件按固定步长抽样扫描
+	textSampleSize      = 64 * 1024   // 大文件单次抽样读取大小，平衡局部异常检测与内存占用
+	fullTextCheckMax    = 1024 * 1024 // 小于等于 1MB 的文件执行完整字节与 UTF-8 校验
+	largeTextStrideStep = 128 * 1024  // 超过 1MB 的文件按固定步长抽样扫描
 	defaultTermRows     = 24
 	defaultTermCols     = 80
 	maxInputLineLen     = 4096
 	pagerSizeRefreshRow = 16 // 每输出 16 行刷新一次终端尺寸，减少频繁 ioctl 系统调用
 	copyBufSize         = 64 * 1024
+	defaultBackupBase   = "/var/backups/cfgmerge" // 默认独立备份根目录，避免污染 destRoot 目标树
 )
 
-var maxSymlinkSnapBytes int64 = 16 * 1024 * 1024 // 备份符号链接目标快照的最大字节数，防止超大目标拖垮备份
+// maxSymlinkSnapBytes 限制符号链接目标快照的最大字节数，防止超大目标拖垮备份或耗尽磁盘。
+var maxSymlinkSnapBytes int64 = 16 * 1024 * 1024
 
-// diffBin 与 sdiffBin 优先校验并使用标准绝对路径；
-// 若绝对路径不可用则逐目录检查 PATH 寻找首个通过安全校验的候选。
+// diffBin 与 sdiffBin 在启动时完成安全校验；若未找到通过安全校验的可执行文件，则置为空字符串并明确报错。
 var (
 	diffBin  = resolveToolBin("/usr/bin/diff", "diff")
 	sdiffBin = resolveToolBin("/usr/bin/sdiff", "sdiff")
@@ -81,7 +82,9 @@ func hasGroupOrWorldWritable(mode fs.FileMode) bool {
 }
 
 // verifyBinarySecurity 对外部可执行文件执行统一安全校验：
-// 必须是普通文件且非符号链接、禁止组/其他可写（绝对路径仅全局可写时允许警告回退）、属主须为 root 或当前 euid。
+// 1. 必须是普通文件且禁止符号链接；
+// 2. 禁止组可写或全局可写（绝对路径仅全局可写时允许告警后继续评估）；
+// 3. 文件属主必须为 root (uid 0) 或当前有效用户 (euid)。
 func verifyBinarySecurity(path string, allowWorldWarnOnAbs bool) error {
 	linfo, err := os.Lstat(path)
 	if err != nil {
@@ -109,8 +112,8 @@ func verifyBinarySecurity(path string, allowWorldWarnOnAbs bool) error {
 	return nil
 }
 
-// resolveToolBin 优先校验绝对路径工具，不可用时扫描 PATH 寻找首个安全候选；
-// 若均不通过校验则返回绝对路径候选并输出明确告警。
+// resolveToolBin 优先校验绝对路径工具，不可用或校验不通过时按顺序扫描 PATH 寻找首个安全候选。
+// 若绝对路径与 PATH 均无可用安全二进制，则返回空字符串而不是回退到不安全路径。
 func resolveToolBin(absolute, name string) string {
 	if _, err := os.Stat(absolute); err == nil {
 		if vErr := verifyBinarySecurity(absolute, true); vErr == nil {
@@ -141,11 +144,11 @@ func resolveToolBin(absolute, name string) string {
 		}
 		return candidate
 	}
-	return absolute
+	fmt.Fprintf(os.Stderr, "Error: no trusted %s binary found (checked %s and PATH)\n", name, absolute)
+	return ""
 }
 
 // termSession 统一管理终端 raw 模式恢复、信号处理与临时合并文件生命周期。
-// 信号监听在会话级统一注册并配合 sync.Once 恢复终端，避免每次翻页重复创建 goroutine。
 type termSession struct {
 	mu          sync.Mutex
 	pendingTmp  string
@@ -294,13 +297,25 @@ func (s *termSession) abortWithMessage(msg string, code int) {
 	os.Exit(code)
 }
 
+// makeBackupRoot 生成隔离的备份子目录。
+// 当 destRoot 为 "/" 时写入 defaultBackupBase；当 destRoot 为非根目录时，将 destRoot 路径映射
+// 到独立的备份根目录（如 /var/backups/cfgmerge/runs/<timestamp>-<rand>/<mapped_dest>），
+// 避免在 destRoot 内部创建备份目录污染目标树。
 func makeBackupRoot(destRoot string) string {
 	ts := time.Now().Format("20060102_150405.000000000")
 	var suffix [4]byte
 	if _, err := rand.Read(suffix[:]); err == nil {
 		ts = ts + "-" + hex.EncodeToString(suffix[:])
 	}
-	return filepath.Join(destRoot, "var/backups/cfgmerge", ts)
+	cleanedDest := filepath.Clean(destRoot)
+	if cleanedDest == "/" || cleanedDest == "." {
+		return filepath.Join(defaultBackupBase, ts)
+	}
+	relDest := strings.TrimPrefix(cleanedDest, string(filepath.Separator))
+	if relDest == "" {
+		return filepath.Join(defaultBackupBase, ts)
+	}
+	return filepath.Join(defaultBackupBase, "runs", ts, relDest)
 }
 
 func isOutsideRel(rel string) bool {
@@ -666,20 +681,39 @@ func collectStagedFiles(stagedDir string) ([]string, error) {
 	return relPaths, nil
 }
 
-// fileInspectMeta 缓存单次条目对比时的元信息、文本属性与 SHA-256 摘要，减少重复 I/O。
+// fileInspectMeta 缓存单次条目对比时的元信息、文本检测结果与 SHA-256 摘要，
+// 避免同一条目在分类、相同内容判定与后续展示阶段重复执行磁盘 I/O。
 type fileInspectMeta struct {
+	path      string
 	info      fs.FileInfo
 	isText    bool
+	hasText   bool
 	sha256Hex string
 	sha256Err error
 	hasHash   bool
 }
 
-func (m *fileInspectMeta) ensureSHA256(path string) (string, error) {
+func newFileInspectMeta(path string, info fs.FileInfo) *fileInspectMeta {
+	return &fileInspectMeta{
+		path: path,
+		info: info,
+	}
+}
+
+func (m *fileInspectMeta) ensureText() bool {
+	if m.hasText {
+		return m.isText
+	}
+	m.isText = isPlainTextFileWithInfo(m.path, m.info)
+	m.hasText = true
+	return m.isText
+}
+
+func (m *fileInspectMeta) ensureSHA256() (string, error) {
 	if m.hasHash {
 		return m.sha256Hex, m.sha256Err
 	}
-	m.sha256Hex, m.sha256Err = sha256File(path)
+	m.sha256Hex, m.sha256Err = sha256File(m.path)
 	m.hasHash = true
 	return m.sha256Hex, m.sha256Err
 }
@@ -715,13 +749,14 @@ func processEntry(rel, stagedDir, destRoot, backupRoot string, dryRun bool, sess
 		return false, false
 	}
 
-	srcMeta := &fileInspectMeta{info: srcLstat, isText: isPlainTextFile(srcFile)}
-	dstMeta := &fileInspectMeta{info: dstLstat, isText: isPlainTextFile(dstFile)}
-	if isSameContentWithMeta(srcFile, dstFile, srcMeta, dstMeta) {
+	srcMeta := newFileInspectMeta(srcFile, srcLstat)
+	dstMeta := newFileInspectMeta(dstFile, dstLstat)
+	if isSameContentWithMeta(srcMeta, dstMeta) {
 		return false, false
 	}
 
-	isBinary := !srcMeta.isText || !dstMeta.isText
+	// 仅在内容确实不同时才按需触发文本属性检测，减少相同文件的无谓扫描。
+	isBinary := !srcMeta.ensureText() || !dstMeta.ensureText()
 	fmt.Println("==================================================================")
 	if isBinary {
 		fmt.Printf("%s[BINARY DIFF DETECTED]%s %s\n", colorYellow, colorReset, dstFile)
@@ -1111,7 +1146,15 @@ func readSampleAt(f *os.File, offset int64, buf []byte, stripBOM bool) bool {
 
 func isPlainTextFile(path string) bool {
 	info, err := os.Lstat(path)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+	if err != nil {
+		return false
+	}
+	return isPlainTextFileWithInfo(path, info)
+}
+
+// isPlainTextFileWithInfo 复用已获取的 Lstat 元信息判断文件是否为纯文本，避免重复 Lstat。
+func isPlainTextFileWithInfo(path string, info fs.FileInfo) bool {
+	if info == nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return false
 	}
 	if info.Size() == 0 {
@@ -1295,8 +1338,8 @@ func printHashInfoWithMeta(label, path string, meta *fileInspectMeta) {
 
 	var sum string
 	var herr error
-	if meta != nil {
-		sum, herr = meta.ensureSHA256(path)
+	if meta != nil && meta.path == path {
+		sum, herr = meta.ensureSHA256()
 	} else {
 		sum, herr = sha256File(path)
 	}
@@ -1318,7 +1361,7 @@ func printPreviewWithPager(path string, pager *linePager) {
 		pager.Println(fmt.Sprintf("[Symlink] -> %s", sanitizeText(target)))
 		return
 	}
-	if !isPlainTextFile(path) {
+	if !isPlainTextFileWithInfo(path, info) {
 		if info != nil && !info.Mode().IsRegular() {
 			pager.Println(fmt.Sprintf("[Special file] mode %s, content not read", info.Mode().String()))
 			return
@@ -1358,14 +1401,18 @@ func printPreviewWithPager(path string, pager *linePager) {
 	}
 }
 
-func isSameContentWithMeta(src, dst string, srcMeta, dstMeta *fileInspectMeta) bool {
+// isSameContentWithMeta 基于缓存的元信息快速判断两文件是否一致：
+// - 符号链接比较链接目标字符串；
+// - 大小不同或任一非普通文件直接返回 false；
+// - 相同大小时统一计算/复用 SHA-256 摘要，避免为相同内容文件重复执行两次逐块读流。
+func isSameContentWithMeta(srcMeta, dstMeta *fileInspectMeta) bool {
 	srcLstat, dstLstat := srcMeta.info, dstMeta.info
 	if srcLstat.Mode()&os.ModeSymlink != 0 || dstLstat.Mode()&os.ModeSymlink != 0 {
 		if srcLstat.Mode()&os.ModeSymlink == 0 || dstLstat.Mode()&os.ModeSymlink == 0 {
 			return false
 		}
-		t1, err1 := os.Readlink(src)
-		t2, err2 := os.Readlink(dst)
+		t1, err1 := os.Readlink(srcMeta.path)
+		t2, err2 := os.Readlink(dstMeta.path)
 		return err1 == nil && err2 == nil && t1 == t2
 	}
 
@@ -1373,37 +1420,8 @@ func isSameContentWithMeta(src, dst string, srcMeta, dstMeta *fileInspectMeta) b
 		return false
 	}
 
-	// 文本文件大小相同时按固定缓冲流式逐块比对，发现首个差异立即返回，避免整文件哈希。
-	if srcMeta.isText && dstMeta.isText {
-		f1, err := openRegularFile(src)
-		if err != nil {
-			return false
-		}
-		defer f1.Close()
-		f2, err := openRegularFile(dst)
-		if err != nil {
-			return false
-		}
-		defer f2.Close()
-
-		b1 := make([]byte, copyBufSize)
-		b2 := make([]byte, copyBufSize)
-		for {
-			n1, err1 := io.ReadFull(f1, b1)
-			n2, err2 := io.ReadFull(f2, b2)
-			if n1 != n2 || !bytes.Equal(b1[:n1], b2[:n2]) {
-				return false
-			}
-			if err1 != nil || err2 != nil {
-				eof1 := err1 == io.EOF || err1 == io.ErrUnexpectedEOF
-				eof2 := err2 == io.EOF || err2 == io.ErrUnexpectedEOF
-				return eof1 && eof2
-			}
-		}
-	}
-
-	srcHash, err1 := srcMeta.ensureSHA256(src)
-	dstHash, err2 := dstMeta.ensureSHA256(dst)
+	srcHash, err1 := srcMeta.ensureSHA256()
+	dstHash, err2 := dstMeta.ensureSHA256()
 	return err1 == nil && err2 == nil && srcHash == dstHash
 }
 
@@ -1414,6 +1432,10 @@ func showColorDiff(oldFile, newFile string, enablePager bool, session *termSessi
 }
 
 func showColorDiffWithPager(oldFile, newFile string, pager *linePager) {
+	if diffBin == "" {
+		fmt.Fprintf(os.Stderr, "Error running diff (%s vs %s): trusted diff binary unavailable\n", sanitizeText(oldFile), sanitizeText(newFile))
+		return
+	}
 	cmd := exec.Command(diffBin, "-u", "--", oldFile, newFile)
 	var stderrBuf bytes.Buffer
 	cmd.Stderr = &stderrBuf
@@ -1468,6 +1490,10 @@ func showColorDiffWithPager(oldFile, newFile string, pager *linePager) {
 }
 
 func runSdiffMerge(oldFile, newFile string, session *termSession) (string, bool) {
+	if sdiffBin == "" {
+		fmt.Fprintf(os.Stderr, "  -> sdiff merge unavailable: trusted sdiff binary not found\n")
+		return "", false
+	}
 	tmpFile, err := os.CreateTemp("", "cfgmerge.merge.*")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "  -> Error creating merge temp file: %v\n", err)
@@ -1622,6 +1648,7 @@ func createTempSymlink(dir, target string) (string, error) {
 }
 
 // snapshotSymlinkTarget 以 O_CREATE|O_EXCL 独占创建快照文件并限制最大拷贝字节数；
+// 快照统一使用受限权限 0600，防止直接继承符号链接目标的宽松权限或特权位。
 // 若链接目标不存在（断链）或不是普通文件则跳过快照，遇其他 I/O 错误显式返回。
 func snapshotSymlinkTarget(src, snapPath string) error {
 	in, err := openRegularFile(src)
@@ -1651,11 +1678,6 @@ func snapshotSymlinkTarget(src, snapPath string) error {
 	out, err := os.OpenFile(snapPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return fmt.Errorf("create snapshot %s: %w", snapPath, err)
-	}
-	if err := out.Chmod(finfo.Mode().Perm()); err != nil {
-		_ = out.Close()
-		_ = os.Remove(snapPath)
-		return fmt.Errorf("set snapshot mode on %s: %w", snapPath, err)
 	}
 	if _, err := io.CopyN(out, in, maxSymlinkSnapBytes); err != nil && err != io.EOF {
 		_ = out.Close()

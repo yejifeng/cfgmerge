@@ -39,6 +39,15 @@ func mustRead(t *testing.T, path string) []byte {
 	return data
 }
 
+func mustLstat(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("Lstat(%s): %v", path, err)
+	}
+	return info
+}
+
 func withStdin(t *testing.T, input string, fn func()) {
 	t.Helper()
 	r, w, err := os.Pipe()
@@ -153,8 +162,8 @@ func TestResolveToolBinWritableAndSymlinkRejected(t *testing.T) {
 	errOut := captureStderr(t, func() {
 		resolved = resolveToolBin("/nonexistent/faketool_writable", "faketool_writable")
 	})
-	if resolved != "/nonexistent/faketool_writable" {
-		t.Errorf("expected fallback when PATH binary is group-writable, got %q", resolved)
+	if resolved != "" {
+		t.Errorf("expected empty string when no trusted binary is available, got %q", resolved)
 	}
 	if !strings.Contains(errOut, "possible PATH hijack") {
 		t.Errorf("expected PATH hijack warning on stderr, got: %q", errOut)
@@ -169,11 +178,22 @@ func TestResolveToolBinWritableAndSymlinkRejected(t *testing.T) {
 	errOutLink := captureStderr(t, func() {
 		resolved = resolveToolBin("/nonexistent/faketool_link", "faketool_link")
 	})
-	if resolved != "/nonexistent/faketool_link" {
-		t.Errorf("expected fallback when PATH binary is symlink, got %q", resolved)
+	if resolved != "" {
+		t.Errorf("expected empty string when PATH binary is symlink, got %q", resolved)
 	}
 	if !strings.Contains(errOutLink, "symlink binary not allowed") {
 		t.Errorf("expected symlink rejection warning on stderr, got: %q", errOutLink)
+	}
+}
+
+func TestMakeBackupRootIsolatedFromDest(t *testing.T) {
+	dest := "/srv/app/config"
+	bak := makeBackupRoot(dest)
+	if strings.HasPrefix(filepath.Clean(bak), filepath.Clean(dest)+string(filepath.Separator)) {
+		t.Fatalf("backup root %q should not be nested inside destRoot %q", bak, dest)
+	}
+	if !strings.HasPrefix(filepath.Clean(bak), filepath.Clean(defaultBackupBase)) {
+		t.Fatalf("expected backup root %q under %q", bak, defaultBackupBase)
 	}
 }
 
@@ -192,7 +212,7 @@ func TestResolveBackupPathValidation(t *testing.T) {
 
 func TestShowColorDiffMissingDiffBinary(t *testing.T) {
 	oldBin := diffBin
-	diffBin = "/nonexistent/diff"
+	diffBin = ""
 	t.Cleanup(func() { diffBin = oldBin })
 
 	errOut := captureStderr(t, func() {
@@ -205,7 +225,7 @@ func TestShowColorDiffMissingDiffBinary(t *testing.T) {
 
 func TestRunSdiffMergeMissingSdiffBinary(t *testing.T) {
 	oldBin := sdiffBin
-	sdiffBin = "/nonexistent/sdiff"
+	sdiffBin = ""
 	t.Cleanup(func() { sdiffBin = oldBin })
 
 	mergedTmp, ok := runSdiffMerge("/nonexistent/old.conf", "/nonexistent/new.conf", nil)
@@ -305,22 +325,16 @@ func TestInteractivePromptsActions(t *testing.T) {
 	binSrc := filepath.Join(tmpDir, "b.bin")
 	mustWrite(t, binDst, []byte{0x00, 0x01}, 0644)
 	mustWrite(t, binSrc, []byte{0x00, 0x02}, 0644)
-	dstInfo, err := os.Lstat(binDst)
-	if err != nil {
-		t.Fatal(err)
-	}
-	srcInfo, err := os.Lstat(binSrc)
-	if err != nil {
-		t.Fatal(err)
-	}
+	dstInfo := mustLstat(t, binDst)
+	srcInfo := mustLstat(t, binSrc)
 	withStdin(t, "h\ns\n", func() {
 		res := handleBinaryPrompt(
 			binSrc,
 			binDst,
 			destDir,
 			bakDir,
-			&fileInspectMeta{info: dstInfo, isText: false},
-			&fileInspectMeta{info: srcInfo, isText: false},
+			newFileInspectMeta(binDst, dstInfo),
+			newFileInspectMeta(binSrc, srcInfo),
 			session,
 		)
 		if res != promptNextFile {
@@ -382,6 +396,10 @@ func TestMergeDeclinedCleansTempFileAndKeepsDst(t *testing.T) {
 }
 
 func TestMergeInstallFailureDetachesTempFileAndStripsSetuid(t *testing.T) {
+	// 使用隔离的 TMPDIR 避免并发测试扫描全局 os.TempDir() 产生干扰。
+	isolatedTmp := t.TempDir()
+	t.Setenv("TMPDIR", isolatedTmp)
+
 	tmpDir := t.TempDir()
 	destDir := filepath.Join(tmpDir, "dest")
 	bakDir := filepath.Join(tmpDir, "bak")
@@ -414,7 +432,7 @@ func TestMergeInstallFailureDetachesTempFileAndStripsSetuid(t *testing.T) {
 	if session.pendingTmp != "" {
 		t.Errorf("expected session to detach temp file on install failure, got %q", session.pendingTmp)
 	}
-	matches, err := filepath.Glob(filepath.Join(os.TempDir(), "cfgmerge.merge.*"))
+	matches, err := filepath.Glob(filepath.Join(isolatedTmp, "cfgmerge.merge.*"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -427,7 +445,6 @@ func TestMergeInstallFailureDetachesTempFileAndStripsSetuid(t *testing.T) {
 	if keptTmp == "" {
 		t.Fatalf("expected detached merged temp file to remain on disk for retry")
 	}
-	t.Cleanup(func() { _ = os.Remove(keptTmp) })
 
 	// 修复备份阻塞文件后重试安装合并文件，验证 setuid 位已被剥离
 	_ = os.Remove(bakDir)
@@ -436,10 +453,7 @@ func TestMergeInstallFailureDetachesTempFileAndStripsSetuid(t *testing.T) {
 			t.Fatalf("expected retry merge install to succeed, got %v", res)
 		}
 	})
-	info, err := os.Lstat(txtDst)
-	if err != nil {
-		t.Fatal(err)
-	}
+	info := mustLstat(t, txtDst)
 	if info.Mode()&os.ModeSetuid != 0 {
 		t.Errorf("expected setuid bit stripped on merged install, got mode %v", info.Mode())
 	}
@@ -465,31 +479,22 @@ func TestIsSameContentWithMeta(t *testing.T) {
 	mustWrite(t, binDiff, []byte{0x00, 0x10, 0x20, 0x30, 0x81}, 0644)
 
 	cases := []struct {
-		src    string
-		dst    string
-		isText bool
-		want   bool
-		desc   string
+		src  string
+		dst  string
+		want bool
+		desc string
 	}{
-		{fileA, fileB, true, true, "identical text files"},
-		{fileA, fileC, true, false, "same-size text files with different content"},
-		{fileA, fileD, true, false, "different-size text files"},
-		{binSame1, binSame2, false, true, "identical binary files"},
-		{binSame1, binDiff, false, false, "different binary files"},
+		{fileA, fileB, true, "identical text files"},
+		{fileA, fileC, false, "same-size text files with different content"},
+		{fileA, fileD, false, "different-size text files"},
+		{binSame1, binSame2, true, "identical binary files"},
+		{binSame1, binDiff, false, "different binary files"},
 	}
 
 	for _, tc := range cases {
-		infoSrc, err := os.Lstat(tc.src)
-		if err != nil {
-			t.Fatal(err)
-		}
-		infoDst, err := os.Lstat(tc.dst)
-		if err != nil {
-			t.Fatal(err)
-		}
-		mSrc := &fileInspectMeta{info: infoSrc, isText: tc.isText}
-		mDst := &fileInspectMeta{info: infoDst, isText: tc.isText}
-		if got := isSameContentWithMeta(tc.src, tc.dst, mSrc, mDst); got != tc.want {
+		mSrc := newFileInspectMeta(tc.src, mustLstat(t, tc.src))
+		mDst := newFileInspectMeta(tc.dst, mustLstat(t, tc.dst))
+		if got := isSameContentWithMeta(mSrc, mDst); got != tc.want {
 			t.Errorf("%s: got %v, want %v", tc.desc, got, tc.want)
 		}
 	}
@@ -552,11 +557,20 @@ func TestSnapshotSymlinkTargetEdgeCases(t *testing.T) {
 	}
 
 	validTarget := filepath.Join(tmpDir, "valid_target")
-	mustWrite(t, validTarget, []byte("hello\n"), 0644)
+	mustWrite(t, validTarget, []byte("hello\n"), 0777)
 	validLink := filepath.Join(tmpDir, "valid_link")
 	if err := os.Symlink(validTarget, validLink); err != nil {
 		t.Fatal(err)
 	}
+	validSnap := filepath.Join(tmpDir, "valid.snap")
+	if err := snapshotSymlinkTarget(validLink, validSnap); err != nil {
+		t.Fatalf("expected snapshot to succeed, got: %v", err)
+	}
+	snapInfo := mustLstat(t, validSnap)
+	if snapInfo.Mode().Perm() != 0600 {
+		t.Errorf("expected snapshot permissions clamped to 0600, got %04o", snapInfo.Mode().Perm())
+	}
+
 	existingSnap := filepath.Join(tmpDir, "existing.snap")
 	mustWrite(t, existingSnap, []byte("already here"), 0600)
 	if err := snapshotSymlinkTarget(validLink, existingSnap); err == nil {
@@ -600,10 +614,7 @@ func TestInstallFileNewAndOverwrite(t *testing.T) {
 	if err := installFile(srcUpdated, dstExisting, destDir, backupDir); err != nil {
 		t.Fatalf("installFile failed for overwrite: %v", err)
 	}
-	infoExisting, err := os.Lstat(dstExisting)
-	if err != nil {
-		t.Fatal(err)
-	}
+	infoExisting := mustLstat(t, dstExisting)
 	if infoExisting.Mode().Perm() != 0600 {
 		t.Errorf("expected original permissions 0600 to be preserved, got %04o", infoExisting.Mode().Perm())
 	}
@@ -705,10 +716,7 @@ func TestInstallFilePreservesSpecialBitsAndRejectsChangedSrc(t *testing.T) {
 	if err := installFile(srcFile, dstFile, destDir, backupDir); err != nil {
 		t.Fatalf("installFile failed: %v", err)
 	}
-	info, err := os.Lstat(dstFile)
-	if err != nil {
-		t.Fatal(err)
-	}
+	info := mustLstat(t, dstFile)
 	if info.Mode().Perm() != 0o600 || info.Mode()&os.ModeSetuid == 0 {
 		t.Errorf("expected setuid + 0600 preserved, got %s", info.Mode().String())
 	}
@@ -716,10 +724,7 @@ func TestInstallFilePreservesSpecialBitsAndRejectsChangedSrc(t *testing.T) {
 	raceSrc := filepath.Join(tmpDir, "race.conf")
 	raceDst := filepath.Join(tmpDir, "race_out.conf")
 	mustWrite(t, raceSrc, []byte("initial"), 0644)
-	staleInfo, err := os.Lstat(raceSrc)
-	if err != nil {
-		t.Fatal(err)
-	}
+	staleInfo := mustLstat(t, raceSrc)
 	_ = os.Remove(raceSrc)
 	mustWrite(t, raceSrc, []byte("replaced-longer-content"), 0644)
 	if err := copyRegularFile(raceSrc, raceDst, 0644, staleInfo); err == nil || !strings.Contains(err.Error(), "changed during operation") {
