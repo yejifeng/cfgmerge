@@ -12,48 +12,38 @@ import (
 	"testing"
 )
 
-func captureStdout(t *testing.T, fn func()) string {
+// captureFile 在 goroutine 中并发读取管道，避免被捕获输出超过 64KB 管道缓冲区时死锁
+func captureFile(t *testing.T, target **os.File, fn func()) string {
 	t.Helper()
-	orig := os.Stdout
+	orig := *target
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatalf("os.Pipe failed: %v", err)
 	}
-	os.Stdout = w
+	*target = w
+
+	done := make(chan string, 1)
+	go func() {
+		var buf bytes.Buffer
+		_, _ = io.Copy(&buf, r)
+		done <- buf.String()
+	}()
 
 	fn()
 
 	_ = w.Close()
-	os.Stdout = orig
-
-	var buf bytes.Buffer
-	if _, err := io.Copy(&buf, r); err != nil {
-		t.Fatalf("read stdout failed: %v", err)
-	}
+	*target = orig
+	out := <-done
 	_ = r.Close()
-	return buf.String()
+	return out
+}
+
+func captureStdout(t *testing.T, fn func()) string {
+	return captureFile(t, &os.Stdout, fn)
 }
 
 func captureStderr(t *testing.T, fn func()) string {
-	t.Helper()
-	orig := os.Stderr
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("os.Pipe failed: %v", err)
-	}
-	os.Stderr = w
-
-	fn()
-
-	_ = w.Close()
-	os.Stderr = orig
-
-	var buf bytes.Buffer
-	if _, err := io.Copy(&buf, r); err != nil {
-		t.Fatalf("read stderr failed: %v", err)
-	}
-	_ = r.Close()
-	return buf.String()
+	return captureFile(t, &os.Stderr, fn)
 }
 
 func TestShowColorDiffMissingDiffBinary(t *testing.T) {
@@ -609,6 +599,104 @@ func TestDryRunCLIIntegration(t *testing.T) {
 	pngContent, err := os.ReadFile(filepath.Join(destDir, "etc", "logo.png"))
 	if err != nil || !bytes.Equal(pngContent, binDstData) {
 		t.Errorf("dry-run must not overwrite binary files on disk, got: %x", pngContent)
+	}
+}
+
+func TestInteractiveInstallCLIIntegration(t *testing.T) {
+	tmpDir := t.TempDir()
+	binPath := filepath.Join(tmpDir, "cfgmerge")
+
+	buildCmd := exec.Command("go", "build", "-o", binPath, ".")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("failed to build binary: %v\n%s", err, string(out))
+	}
+
+	stagedDir := filepath.Join(tmpDir, "staged")
+	destDir := filepath.Join(tmpDir, "dest")
+
+	srcFile := filepath.Join(stagedDir, "etc", "app.conf")
+	if err := os.MkdirAll(filepath.Dir(srcFile), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srcFile, []byte("mode=new\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	dstFile := filepath.Join(destDir, "etc", "app.conf")
+	if err := os.MkdirAll(filepath.Dir(dstFile), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dstFile, []byte("mode=old\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 第一次运行：选择 [s]kip，目标文件必须原样保留且不产生备份
+	runCmd := exec.Command(binPath, stagedDir, destDir)
+	runCmd.Stdin = strings.NewReader("s\n")
+	output := func() string {
+		outBytes, err := runCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("cfgmerge (skip) exited with error: %v\nOutput:\n%s", err, string(outBytes))
+		}
+		return string(outBytes)
+	}()
+	for _, marker := range []string{"[DIFF DETECTED]", "Action: [i]nstall overwrite"} {
+		if !strings.Contains(output, marker) {
+			t.Errorf("expected output to contain %q, got:\n%s", marker, output)
+		}
+	}
+
+	got, err := os.ReadFile(dstFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "mode=old\n" {
+		t.Errorf("skip must not modify destination, got: %q", string(got))
+	}
+	if _, err := os.Stat(filepath.Join(destDir, "var", "backups", "cfgmerge")); !os.IsNotExist(err) {
+		t.Errorf("skip must not create backups")
+	}
+
+	// 第二次运行：选择 [i]nstall，内容更新、0600 权限保留、备份落在 dest_root 下
+	runCmd = exec.Command(binPath, stagedDir, destDir)
+	runCmd.Stdin = strings.NewReader("i\n")
+	outBytes, err := runCmd.CombinedOutput()
+	output = string(outBytes)
+	if err != nil {
+		t.Fatalf("cfgmerge (install) exited with error: %v\nOutput:\n%s", err, output)
+	}
+	for _, marker := range []string{"Original backed up to", "Updated and preserved metadata"} {
+		if !strings.Contains(output, marker) {
+			t.Errorf("expected output to contain %q, got:\n%s", marker, output)
+		}
+	}
+
+	got, err = os.ReadFile(dstFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "mode=new\n" {
+		t.Errorf("install must update destination, got: %q", string(got))
+	}
+	info, err := os.Lstat(dstFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Errorf("expected original permissions 0600 to be preserved, got %04o", info.Mode().Perm())
+	}
+
+	// 备份保留目标机的绝对路径结构：backupRoot + dst 绝对路径
+	bakMatches, err := filepath.Glob(filepath.Join(destDir, "var", "backups", "cfgmerge", "*", dstFile))
+	if err != nil || len(bakMatches) != 1 {
+		t.Fatalf("expected exactly one backup under dest_root/var/backups/cfgmerge, got %v (err: %v)", bakMatches, err)
+	}
+	gotBackup, err := os.ReadFile(bakMatches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotBackup) != "mode=old\n" {
+		t.Errorf("backup content mismatch: got %q", string(gotBackup))
 	}
 }
 

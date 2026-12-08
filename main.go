@@ -76,7 +76,9 @@ func main() {
 		fmt.Printf("%s[DRY-RUN mode enabled: previewing changes only, no files will be modified]%s\n", colorCyan, colorReset)
 	}
 
-	backupRoot := filepath.Join("/var/backups/cfgmerge", time.Now().Format("20060102_150405"))
+	// 备份目录位于目标根目录下：默认 dest_root=/ 时即 /var/backups/cfgmerge，
+	// 沙盒演练（自定义 dest_root）时备份留在沙盒内，避免非 root 写不进 /var/backups
+	backupRoot := filepath.Join(destRoot, "var/backups/cfgmerge", time.Now().Format("20060102_150405"))
 
 	var relPaths []string
 	err = filepath.WalkDir(stagedDir, func(path string, d fs.DirEntry, err error) error {
@@ -116,7 +118,6 @@ func main() {
 		srcFile := filepath.Join(stagedDir, rel)
 		dstFile := filepath.Join(destRoot, rel)
 		isBinary := !isPlainTextFile(srcFile) || !isPlainTextFile(dstFile)
-
 
 		dstLstat, err := os.Lstat(dstFile)
 
