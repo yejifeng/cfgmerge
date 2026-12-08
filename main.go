@@ -88,7 +88,8 @@ func hasGroupOrWorldWritable(mode fs.FileMode) bool {
 // verifyBinarySecurity 对外部可执行文件执行统一安全校验：
 // 1. 必须是普通文件且禁止符号链接；
 // 2. 禁止组可写或全局可写（绝对路径仅全局可写时允许告警后继续评估）；
-// 3. 文件属主必须为 root (uid 0) 或当前有效用户 (euid)。
+// 3. 文件属主必须为 root (uid 0) 或当前有效用户 (euid)；
+// 4. 所在目录必须为真实目录且禁止组/全局可写（sticky 目录除外，防止目录级替换劫持）。
 func verifyBinarySecurity(path string, allowWorldWarnOnAbs bool) error {
 	linfo, err := os.Lstat(path)
 	if err != nil {
@@ -112,6 +113,17 @@ func verifyBinarySecurity(path string, allowWorldWarnOnAbs bool) error {
 		if st.Uid != 0 && st.Uid != euid {
 			return fmt.Errorf("untrusted owner uid %d", st.Uid)
 		}
+	}
+	dir := filepath.Dir(path)
+	dinfo, derr := os.Lstat(dir)
+	if derr != nil {
+		return fmt.Errorf("untrusted binary directory %s: %w", dir, derr)
+	}
+	if dinfo.Mode()&os.ModeSymlink != 0 || !dinfo.IsDir() {
+		return fmt.Errorf("untrusted binary directory: %s", dir)
+	}
+	if hasGroupOrWorldWritable(dinfo.Mode()) && dinfo.Mode()&os.ModeSticky == 0 {
+		return fmt.Errorf("binary directory is group/world-writable: %s", dir)
 	}
 	return nil
 }
@@ -277,20 +289,19 @@ func (s *termSession) disableRawInput() {
 }
 
 // restoreTerminal 幂等地将终端恢复至启用 raw 模式前的 termios 状态。
+// restoreOnce.Do 必须在持有 s.mu 时调用：enableRawInput 会在锁内重置该 Once，
+// 若无锁保护，信号处理 goroutine 与主 goroutine 会并发读写 sync.Once 构成数据竞争。
 func (s *termSession) restoreTerminal() {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
-	active := s.rawActive
-	fd := s.rawFd
-	orig := s.origTermios
-	s.mu.Unlock()
-	if !active {
+	defer s.mu.Unlock()
+	if !s.rawActive {
 		return
 	}
 	s.restoreOnce.Do(func() {
-		restoreTermios(fd, &orig)
+		restoreTermios(s.rawFd, &s.origTermios)
 	})
 }
 
@@ -413,10 +424,15 @@ func validateRelPath(rel string) error {
 	return nil
 }
 
-// hasDangerousNameRune 识别控制字符与 Unicode 双向覆写字符（U+202A..U+202E、U+2066..U+2069），
+// hasDangerousNameRune 识别控制字符与 Unicode 双向格式字符
+// （U+061C、U+200E..U+200F、U+202A..U+202E、U+2066..U+2069），
 // 防止终端转义注入与视觉顺序欺骗攻击。
 func hasDangerousNameRune(r rune) bool {
 	if unicode.IsControl(r) {
+		return true
+	}
+	switch r {
+	case 0x061C, 0x200E, 0x200F: // ALM, LRM, RLM
 		return true
 	}
 	return (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069)
@@ -643,7 +659,7 @@ func handleNewFilePrompt(srcFile, dstFile, destRoot, backupRoot string, session 
 		"Invalid input. Please enter i, s, or q.",
 		session,
 		[]promptOption{
-			newInstallPromptOption(srcFile, dstFile, destRoot, backupRoot, "Install", false),
+			newInstallPromptOption(srcFile, dstFile, destRoot, backupRoot, "Install", true),
 		},
 	)
 }
@@ -655,7 +671,7 @@ func handleBinaryPrompt(srcFile, dstFile, destRoot, backupRoot string, dstMeta, 
 		"Invalid input. Please enter i, h, s, or q.",
 		session,
 		[]promptOption{
-			newInstallPromptOption(srcFile, dstFile, destRoot, backupRoot, "Update", false),
+			newInstallPromptOption(srcFile, dstFile, destRoot, backupRoot, "Update", true),
 			{
 				key: "h",
 				handler: func() (promptResult, bool) {
@@ -713,7 +729,7 @@ func handleTextDiffPrompt(srcFile, dstFile, destRoot, backupRoot string, dryRun 
 		"Invalid input. Please enter i, m, d, s, or q.",
 		session,
 		[]promptOption{
-			newInstallPromptOption(srcFile, dstFile, destRoot, backupRoot, "Update", false),
+			newInstallPromptOption(srcFile, dstFile, destRoot, backupRoot, "Update", true),
 			{
 				key: "m",
 				handler: func() (promptResult, bool) {
@@ -1532,6 +1548,9 @@ func modeOctal(m fs.FileMode) string {
 	return fmt.Sprintf("%04o", bits)
 }
 
+// errNotRegularFile 标识打开路径指向非普通文件（如 FIFO/设备节点/目录），供调用方用 errors.Is 判定。
+var errNotRegularFile = errors.New("not a regular file")
+
 // openRegularFile 使用 O_NONBLOCK 打开文件并验证 f.Stat() 为普通文件，防止 FIFO/设备节点阻塞读取。
 func openRegularFile(path string) (*os.File, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
@@ -1545,7 +1564,7 @@ func openRegularFile(path string) (*os.File, error) {
 	}
 	if !finfo.Mode().IsRegular() {
 		f.Close()
-		return nil, fmt.Errorf("%s: not a regular file (mode %s)", path, finfo.Mode().String())
+		return nil, fmt.Errorf("%w: %s (mode %s)", errNotRegularFile, path, finfo.Mode().String())
 	}
 	return f, nil
 }
@@ -1780,11 +1799,13 @@ func showColorDiffWithPager(oldFile, newFile string, pager *linePager) {
 		}
 	}
 
-	if err := scanner.Err(); err != nil {
-		pager.Println(fmt.Sprintf("  (diff output truncated: %v)", err))
-		if _, err := io.Copy(io.Discard, stdout); err != nil {
-			fmt.Fprintf(os.Stderr, "Error draining diff output: %v\n", err)
-		}
+	scanErr := scanner.Err()
+	// 用户跳过预览或扫描中断时同样必须排空剩余输出，否则 diff 写满管道后阻塞，cmd.Wait 会永久挂起。
+	if _, err := io.Copy(io.Discard, stdout); err != nil {
+		fmt.Fprintf(os.Stderr, "Error draining diff output: %v\n", err)
+	}
+	if scanErr != nil {
+		pager.Println(fmt.Sprintf("  (diff output truncated: %v)", scanErr))
 	}
 	// diff 发现差异时返回退出码 1，属于预期结果而非执行失败。
 	if err := cmd.Wait(); err != nil {
@@ -1827,11 +1848,13 @@ func runSdiffMerge(oldFile, newFile string, session *termSession) (string, bool)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
-		if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 1 {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
 			fmt.Fprintf(os.Stderr, "  -> sdiff merge failed: %v\n", err)
 			session.cleanupPendingTmp()
 			return "", false
 		}
+		fmt.Println("  -> Warning: sdiff exited with status 1; merge may be incomplete, review before install")
 	}
 
 	return tmpPath, true
@@ -1977,7 +2000,7 @@ func openTargetRegularFile(path string) (*os.File, fs.FileInfo, string, error) {
 		if errors.Is(err, fs.ErrNotExist) || (errors.As(err, &pathErr) && errors.Is(pathErr.Err, syscall.ENXIO)) {
 			return nil, nil, "(symlink target is missing or unreadable)", err
 		}
-		if strings.Contains(err.Error(), "not a regular file") {
+		if errors.Is(err, errNotRegularFile) {
 			return nil, nil, "(symlink target is not a regular file, content not read)", err
 		}
 		return nil, nil, "", err
