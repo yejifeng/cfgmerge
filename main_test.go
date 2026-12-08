@@ -94,7 +94,7 @@ func TestRunSdiffMergeMissingSdiffBinary(t *testing.T) {
 	sdiffBin = "/nonexistent/sdiff"
 	t.Cleanup(func() { sdiffBin = oldBin })
 
-	mergedTmp, ok := runSdiffMerge("/nonexistent/old.conf", "/nonexistent/new.conf")
+	mergedTmp, _, ok := runSdiffMerge("/nonexistent/old.conf", "/nonexistent/new.conf")
 	if ok {
 		t.Errorf("expected merge to fail when sdiff is unavailable")
 	}
@@ -114,7 +114,7 @@ func TestRunSdiffMergeEmptyResultIsInstallable(t *testing.T) {
 	sdiffBin = script
 	t.Cleanup(func() { sdiffBin = oldBin })
 
-	mergedTmp, ok := runSdiffMerge("/nonexistent/old.conf", "/nonexistent/new.conf")
+	mergedTmp, _, ok := runSdiffMerge("/nonexistent/old.conf", "/nonexistent/new.conf")
 	if !ok {
 		t.Fatalf("expected empty merge result to be treated as success (installable)")
 	}
@@ -894,7 +894,7 @@ func TestRunSdiffMergeTroubleExitCode(t *testing.T) {
 	var mergedTmp string
 	var ok bool
 	errOut := captureStderr(t, func() {
-		mergedTmp, ok = runSdiffMerge("/nonexistent/old.conf", "/nonexistent/new.conf")
+		mergedTmp, _, ok = runSdiffMerge("/nonexistent/old.conf", "/nonexistent/new.conf")
 	})
 	if ok {
 		t.Errorf("expected sdiff exit 2 to be treated as failure")
@@ -999,6 +999,55 @@ func TestDryRunCLIIntegration(t *testing.T) {
 	pngContent, err := os.ReadFile(filepath.Join(destDir, "etc", "logo.png"))
 	if err != nil || !bytes.Equal(pngContent, binDstData) {
 		t.Errorf("dry-run must not overwrite binary files on disk, got: %x", pngContent)
+	}
+}
+
+func TestControlCharFileNameSkippedCLI(t *testing.T) {
+	tmpDir := t.TempDir()
+	binPath := buildTestBinary(t)
+
+	stagedDir := filepath.Join(tmpDir, "staged")
+	destDir := filepath.Join(tmpDir, "dest")
+	_ = os.MkdirAll(filepath.Join(stagedDir, "etc"), 0755)
+
+	if err := os.WriteFile(filepath.Join(stagedDir, "etc", "good.conf"), []byte("good=true\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// 文件名含控制字符（0x01 与 ANSI ESC）：不得被回显或安装，也不得中断其余文件的处理
+	if err := os.WriteFile(filepath.Join(stagedDir, "etc", "bad\x01name.conf"), []byte("evil=true\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stagedDir, "etc", "\x1b[2Jesc.conf"), []byte("evil=true\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.MkdirAll(filepath.Join(stagedDir, "etc", "evil\x02dir"), 0755)
+	if err := os.WriteFile(filepath.Join(stagedDir, "etc", "evil\x02dir", "nested.conf"), []byte("nested\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	runCmd := exec.Command(binPath, "--dry-run", stagedDir, destDir)
+	outBytes, err := runCmd.CombinedOutput()
+	output := string(outBytes)
+	if err != nil {
+		t.Fatalf("cfgmerge --dry-run exited with error: %v\nOutput:\n%s", err, output)
+	}
+
+	if !strings.Contains(output, "good.conf") {
+		t.Errorf("expected normal file to be processed, output:\n%s", output)
+	}
+	if !strings.Contains(output, "Scanned 1 file(s)") {
+		t.Errorf("expected only the normal file to be scanned, output:\n%s", output)
+	}
+	for _, poisoned := range []string{"bad\x01name.conf", "\x1b[2Jesc.conf", "nested.conf"} {
+		if strings.Contains(output, poisoned) {
+			t.Errorf("entry with control character in name must be skipped, got %q in output:\n%s", poisoned, output)
+		}
+	}
+	if !strings.Contains(output, "Skip: control character in file name") {
+		t.Errorf("expected skip warning for control-character file names, output:\n%s", output)
+	}
+	if _, err := os.Stat(filepath.Join(destDir, "etc", "bad\x01name.conf")); !os.IsNotExist(err) {
+		t.Errorf("file with control character must not be installed")
 	}
 }
 
@@ -1345,7 +1394,7 @@ func TestRunSdiffMergePreservesPermissions(t *testing.T) {
 	sdiffBin = script
 	t.Cleanup(func() { sdiffBin = oldBin })
 
-	mergedTmp, ok := runSdiffMerge(oldFile, oldFile)
+	mergedTmp, mergedMode, ok := runSdiffMerge(oldFile, oldFile)
 	if !ok {
 		t.Fatalf("expected merge to succeed")
 	}
@@ -1355,9 +1404,12 @@ func TestRunSdiffMergePreservesPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 回归背景：CreateTemp 产物固定 0600，若 dst 意外消失会被原样装进系统
-	if info.Mode().Perm() != 0o640 {
-		t.Errorf("expected merged temp file mode 0640, got %04o", info.Mode().Perm())
+	// 临时文件在确认安装前必须保持 CreateTemp 的 0600，避免中止时敏感内容滞留 /tmp
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("expected merged temp file to stay 0600 before install, got %04o", info.Mode().Perm())
+	}
+	if mergedMode != 0o640 {
+		t.Errorf("expected merged mode 0640 derived from old file, got %04o", mergedMode)
 	}
 }
 

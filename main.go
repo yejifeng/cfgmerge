@@ -127,6 +127,18 @@ func main() {
 			return err
 		}
 		name := d.Name()
+		// POSIX 文件名可含控制字符；staged 目录可能来自不可信来源，回显路径时
+		// 控制字符可经 ANSI/OSC 序列操纵终端（与内容 sanitizeText 同类风险）。
+		// 直接拒绝此类条目，同时保护回显、备份路径与安装路径
+		for _, r := range name {
+			if unicode.IsControl(r) {
+				fmt.Fprintf(os.Stderr, "Skip: control character in file name: %q\n", path)
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+		}
 		if d.IsDir() {
 			switch name {
 			case ".git", ".svn", ".hg", "CVS", ".DS_Store":
@@ -260,12 +272,16 @@ func main() {
 				}
 				goto nextFile
 			case "m":
-				mergedTmp, ok := runSdiffMerge(dstFile, srcFile)
+				mergedTmp, mergedMode, ok := runSdiffMerge(dstFile, srcFile)
 				if ok {
 					fmt.Println("--- Merged Result Preview ---")
 					showColorDiff(dstFile, mergedTmp)
 					confirm := strings.ToLower(promptAction("Install merged file? [y/n] > "))
 					if confirm == "y" {
+						// 确认安装时才放宽临时文件权限；中止（EOF）时 0600 副本不会滞留 /tmp
+						if err := os.Chmod(mergedTmp, mergedMode); err != nil {
+							fmt.Fprintf(os.Stderr, "  -> Warning: failed to set merged file permissions: %v\n", err)
+						}
 						if err := installFile(mergedTmp, dstFile, backupRoot); err != nil {
 							fmt.Fprintf(os.Stderr, "  -> Install failed: %v\n", err)
 							fmt.Printf("  -> Merged file kept for retry: %s\n", mergedTmp)
@@ -657,20 +673,22 @@ func isSameContent(src, dst string, dstLstat fs.FileInfo) bool {
 
 func showColorDiff(oldFile, newFile string) {
 	cmd := exec.Command(diffBin, "-u", "--", oldFile, newFile)
-	out, err := cmd.CombinedOutput()
-	// diff 退出码 0 表示相同、1 表示有差异，均属正常；退出码 2 或执行失败才是真正的错误
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 1 {
-			fmt.Fprintf(os.Stderr, "Error running diff (%s vs %s): %v\n", oldFile, newFile, err)
-			if len(out) > 0 {
-				fmt.Println(sanitizeText(string(out)))
-			}
-			return
-		}
+		fmt.Fprintf(os.Stderr, "Error running diff (%s vs %s): %v\n", sanitizeText(oldFile), sanitizeText(newFile), err)
+		return
 	}
-	lines := strings.Split(string(out), "\n")
-	for _, line := range lines {
-		line = sanitizeText(line)
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "Error running diff (%s vs %s): %v\n", sanitizeText(oldFile), sanitizeText(newFile), err)
+		return
+	}
+	// 流式逐行处理：超大文本差异（如数百 MB 日志全量不同）不再全量缓冲进内存
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		line := sanitizeText(scanner.Text())
 		switch {
 		case strings.HasPrefix(line, "---"), strings.HasPrefix(line, "+++"):
 			fmt.Printf("%s%s%s\n", colorCyan, line, colorReset)
@@ -682,13 +700,33 @@ func showColorDiff(oldFile, newFile string) {
 			fmt.Println(line)
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		fmt.Printf("  (diff output truncated: %v)\n", err)
+		// scanner 中断后必须排空管道，否则 diff 写满管道会阻塞，Wait 将死锁
+		if _, err := io.Copy(io.Discard, stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "Error draining diff output: %v\n", err)
+		}
+	}
+	// diff 退出码 0 表示相同、1 表示有差异，均属正常；退出码 2 或执行失败才是真正的错误
+	if err := cmd.Wait(); err != nil {
+		if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 1 {
+			fmt.Fprintf(os.Stderr, "Error running diff (%s vs %s): %v\n", sanitizeText(oldFile), sanitizeText(newFile), err)
+			if stderrBuf.Len() > 0 {
+				fmt.Println(sanitizeText(stderrBuf.String()))
+			}
+			return
+		}
+	}
+	if stderrBuf.Len() > 0 {
+		fmt.Println(sanitizeText(stderrBuf.String()))
+	}
 }
 
-func runSdiffMerge(oldFile, newFile string) (string, bool) {
+func runSdiffMerge(oldFile, newFile string) (string, fs.FileMode, bool) {
 	tmpFile, err := os.CreateTemp("", "cfgmerge.merge.*")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "  -> Error creating merge temp file: %v\n", err)
-		return "", false
+		return "", 0, false
 	}
 	tmpPath := tmpFile.Name()
 	tmpFile.Close()
@@ -703,20 +741,18 @@ func runSdiffMerge(oldFile, newFile string) (string, bool) {
 		if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 1 {
 			fmt.Fprintf(os.Stderr, "  -> sdiff merge failed: %v\n", err)
 			_ = os.Remove(tmpPath)
-			return "", false
+			return "", 0, false
 		}
 	}
 
-	// CreateTemp 产物固定 0600：若安装时 dst 恰好消失，该权限会被原样装进系统；
-	// 取目标文件原权限、取不到则回落 0644
+	// 临时文件保持 CreateTemp 的 0600，直到用户确认安装才由调用方放宽：
+	// 若提前改成目标权限（常见 0644），用户中止（EOF）时 /tmp 会滞留一份全员可读的合并结果。
+	// 返回的目标模式取自 oldFile 原权限、取不到则回落 0644
 	mode := fs.FileMode(0o644)
 	if info, err := os.Stat(oldFile); err == nil && info.Mode().IsRegular() {
 		mode = info.Mode().Perm()
 	}
-	if err := os.Chmod(tmpPath, mode); err != nil {
-		fmt.Fprintf(os.Stderr, "  -> Warning: failed to set merged file permissions: %v\n", err)
-	}
-	return tmpPath, true
+	return tmpPath, mode, true
 }
 
 func installFile(src, dst, backupRoot string) error {
@@ -764,11 +800,23 @@ func installFile(src, dst, backupRoot string) error {
 			return fmt.Errorf("read staged symlink: %w", err)
 		}
 		if exists {
-			if err := os.Remove(dst); err != nil {
-				return fmt.Errorf("remove old destination: %w", err)
+			// 经临时链接 rename 原子替换：Symlink/Rename 任一失败 dst 仍保持原状，
+			// 不会像“先 Remove 再 Symlink”那样把目标位置留在缺失状态
+			tmpLink, terr := os.CreateTemp(filepath.Dir(dst), ".cfgmerge.link.*")
+			if terr != nil {
+				return terr
 			}
-		}
-		if err := os.Symlink(target, dst); err != nil {
+			tmpLinkPath := tmpLink.Name()
+			tmpLink.Close()
+			_ = os.Remove(tmpLinkPath) // 只需唯一名字，Symlink 不能指向已存在路径
+			if err := os.Symlink(target, tmpLinkPath); err != nil {
+				return fmt.Errorf("create staged symlink: %w", err)
+			}
+			if err := os.Rename(tmpLinkPath, dst); err != nil {
+				_ = os.Remove(tmpLinkPath)
+				return fmt.Errorf("replace destination with symlink: %w", err)
+			}
+		} else if err := os.Symlink(target, dst); err != nil {
 			return err
 		}
 		fmt.Printf("  -> Installed symlink: %s -> %s\n", dst, sanitizeText(target))
@@ -847,7 +895,19 @@ func copyEntry(src, dst string, info fs.FileInfo) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("refusing to back up special file (mode %s)", info.Mode().String())
 	}
-	return copyRegularFile(src, dst, permBits(info.Mode()))
+	if err := copyRegularFile(src, dst, permBits(info.Mode())); err != nil {
+		return err
+	}
+	// 备份同时保留属主，回滚才能完整还原；chown（即使属主不变）可能清掉
+	// setuid/setgid，故 chown 成功后再补一次 chmod
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		if err := os.Chown(dst, int(st.Uid), int(st.Gid)); err != nil {
+			fmt.Fprintf(os.Stderr, "  -> Warning: backup ownership not preserved: %v\n", err)
+		} else if err := os.Chmod(dst, permBits(info.Mode())); err != nil {
+			fmt.Fprintf(os.Stderr, "  -> Warning: backup permission bits not restored: %v\n", err)
+		}
+	}
+	return nil
 }
 
 func copyRegularFile(src, dst string, mode fs.FileMode) error {
