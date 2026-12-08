@@ -459,7 +459,17 @@ func isSameContent(src, dst string, dstLstat fs.FileInfo) bool {
 
 func showColorDiff(oldFile, newFile string) {
 	cmd := exec.Command("diff", "-u", oldFile, newFile)
-	out, _ := cmd.CombinedOutput()
+	out, err := cmd.CombinedOutput()
+	// diff 退出码 0 表示相同、1 表示有差异，均属正常；退出码 2 或执行失败才是真正的错误
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 1 {
+			fmt.Fprintf(os.Stderr, "Error running diff (%s vs %s): %v\n", oldFile, newFile, err)
+			if len(out) > 0 {
+				fmt.Println(string(out))
+			}
+			return
+		}
+	}
 	lines := strings.Split(string(out), "\n")
 	for _, line := range lines {
 		switch {
@@ -478,6 +488,7 @@ func showColorDiff(oldFile, newFile string) {
 func runSdiffMerge(oldFile, newFile string) (string, bool) {
 	tmpFile, err := os.CreateTemp("", "cfgmerge.merge.*")
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "  -> Error creating merge temp file: %v\n", err)
 		return "", false
 	}
 	tmpPath := tmpFile.Name()
@@ -488,11 +499,13 @@ func runSdiffMerge(oldFile, newFile string) (string, bool) {
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	_ = cmd.Run()
-
-	info, err := os.Stat(tmpPath)
-	if err != nil || info.Size() == 0 {
-		return tmpPath, false
+	// sdiff 退出码 0/1 表示合并已完成（1 表示存在差异），2 或执行失败才是错误
+	if err := cmd.Run(); err != nil {
+		if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 1 {
+			fmt.Fprintf(os.Stderr, "  -> sdiff merge failed: %v\n", err)
+			os.Remove(tmpPath)
+			return "", false
+		}
 	}
 	return tmpPath, true
 }
@@ -559,10 +572,17 @@ func installFile(src, dst, backupRoot string) error {
 	}
 
 	if hasOrigMeta {
-		_ = os.Chown(dst, origUID, origGID)
-		fmt.Printf("  -> Updated and preserved metadata (%04o, %d:%d)\n", origMode, origUID, origGID)
+		if err := os.Chown(dst, origUID, origGID); err != nil {
+			fmt.Fprintf(os.Stderr, "  -> Warning: failed to preserve ownership %d:%d: %v (permissions %04o were preserved)\n", origUID, origGID, err, origMode)
+		} else {
+			fmt.Printf("  -> Updated and preserved metadata (%04o, %d:%d)\n", origMode, origUID, origGID)
+		}
 	} else {
-		_ = os.Chown(dst, 0, 0)
+		if os.Geteuid() == 0 {
+			if err := os.Chown(dst, 0, 0); err != nil {
+				fmt.Fprintf(os.Stderr, "  -> Warning: chown root:root failed: %v\n", err)
+			}
+		}
 		fmt.Printf("  -> Installed new file: %s\n", dst)
 	}
 	return nil

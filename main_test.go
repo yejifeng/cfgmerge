@@ -34,6 +34,52 @@ func captureStdout(t *testing.T, fn func()) string {
 	return buf.String()
 }
 
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	orig := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe failed: %v", err)
+	}
+	os.Stderr = w
+
+	fn()
+
+	_ = w.Close()
+	os.Stderr = orig
+
+	var buf bytes.Buffer
+	if _, err := io.Copy(&buf, r); err != nil {
+		t.Fatalf("read stderr failed: %v", err)
+	}
+	_ = r.Close()
+	return buf.String()
+}
+
+func TestShowColorDiffMissingDiffBinary(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+
+	errOut := captureStderr(t, func() {
+		showColorDiff("/nonexistent/old.conf", "/nonexistent/new.conf")
+	})
+	if !strings.Contains(errOut, "Error running diff") {
+		t.Errorf("expected diff execution failure to be reported, got: %q", errOut)
+	}
+}
+
+func TestRunSdiffMergeMissingSdiffBinary(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+
+	mergedTmp, ok := runSdiffMerge("/nonexistent/old.conf", "/nonexistent/new.conf")
+	if ok {
+		t.Errorf("expected merge to fail when sdiff is unavailable")
+	}
+	if mergedTmp != "" {
+		os.Remove(mergedTmp)
+		t.Errorf("expected no temp path on failure, got %s", mergedTmp)
+	}
+}
+
 func TestIsPlainTextFile(t *testing.T) {
 	tmpDir := t.TempDir()
 
