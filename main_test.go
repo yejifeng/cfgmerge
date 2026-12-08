@@ -712,7 +712,7 @@ func TestFifoDoesNotBlockReaders(t *testing.T) {
 	// copyRegularFile 的源被换成 FIFO：报错返回且不得在目标路径留下半成品
 	dst := filepath.Join(tmpDir, "copied.bin")
 	runWithinTimeout(t, 5*time.Second, "copyRegularFile(fifo src)", func() {
-		if err := copyRegularFile(fifoPath, dst, 0644); err == nil {
+		if err := copyRegularFile(fifoPath, dst, 0644, nil); err == nil {
 			t.Errorf("expected copyRegularFile with fifo source to fail")
 		}
 	})

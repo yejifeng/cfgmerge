@@ -773,8 +773,14 @@ func installFile(src, dst, backupRoot string) error {
 
 	if exists {
 		bakPath := filepath.Join(backupRoot, dst)
-		if err := os.MkdirAll(filepath.Dir(bakPath), 0755); err != nil {
+		// 备份树 0700：备份内容可能含敏感文件，其他用户不应能遍历枚举备份了哪些文件
+		if err := os.MkdirAll(filepath.Dir(bakPath), 0700); err != nil {
 			return err
+		}
+		// MkdirAll 对已存在目录静默成功：时间戳碰撞（时钟回拨等）会让两次运行
+		// 写入同一 backupRoot 互相覆盖备份，这里显式拒绝复用已存在的备份路径
+		if _, err := os.Lstat(bakPath); err == nil {
+			return fmt.Errorf("backup already exists, refusing to overwrite: %s", bakPath)
 		}
 		if err := copyEntry(dst, bakPath, dstLstat); err != nil {
 			return fmt.Errorf("backup failed: %w", err)
@@ -806,7 +812,7 @@ func installFile(src, dst, backupRoot string) error {
 				return terr
 			}
 			tmpLinkPath := tmpLink.Name()
-			tmpLink.Close()
+			_ = tmpLink.Close()
 			_ = os.Remove(tmpLinkPath) // 只需唯一名字，Symlink 不能指向已存在路径
 			if err := os.Symlink(target, tmpLinkPath); err != nil {
 				return fmt.Errorf("create staged symlink: %w", err)
@@ -829,9 +835,11 @@ func installFile(src, dst, backupRoot string) error {
 	finalMode := srcLstat.Mode().Perm()
 	if hasOrigMeta {
 		finalMode = origMode
+	} else if finalMode&0o022 != 0 {
+		fmt.Fprintf(os.Stderr, "  -> Warning: installing group/world-writable file (mode %s) from staged: %s\n", modeOctal(finalMode), dst)
 	}
 
-	if err := copyRegularFile(src, dst, finalMode); err != nil {
+	if err := copyRegularFile(src, dst, finalMode, srcLstat); err != nil {
 		return err
 	}
 
@@ -875,10 +883,15 @@ func copyEntry(src, dst string, info fs.FileInfo) error {
 		if err != nil {
 			return nil
 		}
-		out, err := os.OpenFile(dst+".content", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, finfo.Mode().Perm())
+		// 先以 0600 创建再显式 Chmod：OpenFile 的 mode 受 umask 影响，
+		// 快照权限会偏离原目标导致回滚元数据失真
+		out, err := os.OpenFile(dst+".content", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "  -> Warning: failed to snapshot symlink target content: %v\n", err)
 			return nil
+		}
+		if err := out.Chmod(finfo.Mode().Perm()); err != nil {
+			fmt.Fprintf(os.Stderr, "  -> Warning: failed to set snapshot permission: %v\n", err)
 		}
 		if _, err := io.Copy(out, in); err != nil {
 			out.Close()
@@ -894,7 +907,7 @@ func copyEntry(src, dst string, info fs.FileInfo) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("refusing to back up special file (mode %s)", info.Mode().String())
 	}
-	if err := copyRegularFile(src, dst, permBits(info.Mode())); err != nil {
+	if err := copyRegularFile(src, dst, permBits(info.Mode()), info); err != nil {
 		return err
 	}
 	// 备份同时保留属主，回滚才能完整还原；chown（即使属主不变）可能清掉
@@ -909,12 +922,28 @@ func copyEntry(src, dst string, info fs.FileInfo) error {
 	return nil
 }
 
-func copyRegularFile(src, dst string, mode fs.FileMode) error {
+func copyRegularFile(src, dst string, mode fs.FileMode, expectSrc os.FileInfo) error {
 	in, err := openRegularFile(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
+
+	// openRegularFile 的 fstat 只能排除 FIFO/设备，无法排除“指向普通文件的
+	// symlink”：源在调用方 Lstat 之后被并发替换时 open 会静默跟随目标，导致
+	// 实际安装/备份的内容与此前展示审查的不一致。用 fd 自身 fstat 与
+	// expectSrc 比对 dev/ino/size，拒绝错配。
+	if expectSrc != nil {
+		finfo, err := in.Stat()
+		if err != nil {
+			return err
+		}
+		st1, ok1 := finfo.Sys().(*syscall.Stat_t)
+		st2, ok2 := expectSrc.Sys().(*syscall.Stat_t)
+		if ok1 && ok2 && (st1.Dev != st2.Dev || st1.Ino != st2.Ino || finfo.Size() != expectSrc.Size()) {
+			return fmt.Errorf("%s: changed during operation, refusing to copy", src)
+		}
+	}
 
 	// 先写入同目录临时文件再原子重命名：中途失败不破坏原文件，且 rename 不会跟随目标符号链接
 	tmp, err := os.CreateTemp(filepath.Dir(dst), ".cfgmerge.tmp.*")
