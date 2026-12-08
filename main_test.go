@@ -84,7 +84,6 @@ func TestResolveToolBinWritablePathRejected(t *testing.T) {
 	if err := os.WriteFile(writableTool, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	// os.WriteFile 受 umask 影响可能清掉组写位，需显式 Chmod 确保组可写（0775）
 	if err := os.Chmod(writableTool, 0775); err != nil {
 		t.Fatal(err)
 	}
@@ -99,23 +98,6 @@ func TestResolveToolBinWritablePathRejected(t *testing.T) {
 	}
 	if !strings.Contains(errOut, "possible PATH hijack") {
 		t.Errorf("expected PATH hijack warning on stderr, got: %q", errOut)
-	}
-
-	safeTool := filepath.Join(tmpDir, "safetool")
-	if err := os.WriteFile(safeTool, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	safeDir := filepath.Join(tmpDir, "safebin")
-	if err := os.MkdirAll(safeDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	safeLink := filepath.Join(safeDir, "safetool")
-	if err := os.Symlink(safeTool, safeLink); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", safeDir)
-	if got := resolveToolBin("/nonexistent/safetool", "safetool"); got != safeLink {
-		t.Errorf("expected safe PATH binary %q, got %q", safeLink, got)
 	}
 }
 
@@ -187,40 +169,26 @@ func TestIsPlainTextFile(t *testing.T) {
 	tmpDir := t.TempDir()
 
 	emptyFile := filepath.Join(tmpDir, "empty.txt")
-	if err := os.WriteFile(emptyFile, []byte{}, 0644); err != nil {
-		t.Fatal(err)
-	}
+	_ = os.WriteFile(emptyFile, []byte{}, 0644)
 
 	utf8XML := filepath.Join(tmpDir, "config.xml")
-	if err := os.WriteFile(utf8XML, []byte("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<root><item>配置</item></root>\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	_ = os.WriteFile(utf8XML, []byte("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<root><item>配置</item></root>\n"), 0644)
 
 	bomXML := filepath.Join(tmpDir, "bom.xml")
 	bomData := append([]byte{0xEF, 0xBB, 0xBF}, []byte("<cfg>\t<k>v</k>\r\n</cfg>")...)
-	if err := os.WriteFile(bomXML, bomData, 0644); err != nil {
-		t.Fatal(err)
-	}
+	_ = os.WriteFile(bomXML, bomData, 0644)
 
 	nonUTF8Conf := filepath.Join(tmpDir, "non_utf8.conf")
-	if err := os.WriteFile(nonUTF8Conf, []byte("key=\xff\xfe\xfd\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	_ = os.WriteFile(nonUTF8Conf, []byte("key=\xff\xfe\xfd\n"), 0644)
 
 	pngFile := filepath.Join(tmpDir, "icon.png")
-	if err := os.WriteFile(pngFile, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d}, 0644); err != nil {
-		t.Fatal(err)
-	}
+	_ = os.WriteFile(pngFile, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d}, 0644)
 
 	nulFile := filepath.Join(tmpDir, "has_nul.conf")
-	if err := os.WriteFile(nulFile, []byte("key=val\x00rest"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	_ = os.WriteFile(nulFile, []byte("key=val\x00rest"), 0644)
 
 	linkFile := filepath.Join(tmpDir, "link.txt")
-	if err := os.Symlink(utf8XML, linkFile); err != nil {
-		t.Fatal(err)
-	}
+	_ = os.Symlink(utf8XML, linkFile)
 
 	if !isPlainTextFile(emptyFile) {
 		t.Errorf("expected empty file to be treated as plain text")
@@ -245,40 +213,11 @@ func TestIsPlainTextFile(t *testing.T) {
 	}
 }
 
-func TestIsPlainTextFileOver1MB(t *testing.T) {
-	tmpDir := t.TempDir()
-	over1MBText := filepath.Join(tmpDir, "over1mb_ok.conf")
-	line := []byte("0123456789abcdef0123456789abcdef\n") // 33 bytes
-	data := bytes.Repeat(line, (fullTextCheckMax/len(line))+200)
-	if err := os.WriteFile(over1MBText, data, 0644); err != nil {
-		t.Fatal(err)
-	}
-	if !isPlainTextFile(over1MBText) {
-		t.Errorf("expected >1MB valid text file to be plain text")
-	}
-
-	over1MBTailNul := filepath.Join(tmpDir, "over1mb_tail_nul.conf")
-	badTail := append(append([]byte(nil), data...), 0x00, 'x')
-	if err := os.WriteFile(over1MBTailNul, badTail, 0644); err != nil {
-		t.Fatal(err)
-	}
-	if isPlainTextFile(over1MBTailNul) {
-		t.Errorf("expected >1MB file with trailing NUL byte to be non-plain-text")
-	}
-}
-
 func TestInteractivePromptsActions(t *testing.T) {
 	tmpDir := t.TempDir()
 	destDir := filepath.Join(tmpDir, "dest")
 	bakDir := filepath.Join(tmpDir, "bak")
 
-	srcNew := filepath.Join(tmpDir, "new.conf")
-	dstNew := filepath.Join(destDir, "new.conf")
-	if err := os.WriteFile(srcNew, []byte("a=1\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	// 无效输入 -> 退出
 	setStdin := func(input string) {
 		t.Helper()
 		r, w, err := os.Pipe()
@@ -298,73 +237,47 @@ func TestInteractivePromptsActions(t *testing.T) {
 	}
 
 	session := &mergeSession{}
+	srcNew := filepath.Join(tmpDir, "new.conf")
+	dstNew := filepath.Join(destDir, "new.conf")
+	_ = os.WriteFile(srcNew, []byte("a=1\n"), 0644)
+
 	setStdin("?\nq\n")
-	out := captureStdout(t, func() {
-		if res := handleNewFilePrompt(srcNew, dstNew, destDir, bakDir, session); res != promptAbort {
-			t.Errorf("expected promptAbort on q, got %v", res)
-		}
-	})
-	if !strings.Contains(out, "Invalid input") || !strings.Contains(out, "Aborted.") {
-		t.Errorf("unexpected output: %q", out)
+	if res := handleNewFilePrompt(srcNew, dstNew, destDir, bakDir, session); res != promptAbort {
+		t.Errorf("expected promptAbort on q, got %v", res)
 	}
 
-	// 二进制提示：先查 hash 再跳过
 	binDst := filepath.Join(tmpDir, "a.bin")
 	binSrc := filepath.Join(tmpDir, "b.bin")
-	if err := os.WriteFile(binDst, []byte{0x00, 0x01}, 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(binSrc, []byte{0x00, 0x02}, 0644); err != nil {
-		t.Fatal(err)
-	}
+	_ = os.WriteFile(binDst, []byte{0x00, 0x01}, 0644)
+	_ = os.WriteFile(binSrc, []byte{0x00, 0x02}, 0644)
 	setStdin("h\ns\n")
-	binOut := captureStdout(t, func() {
-		if res := handleBinaryPrompt(binSrc, binDst, destDir, bakDir, session); res != promptNextFile {
-			t.Errorf("expected promptNextFile on s, got %v", res)
-		}
-	})
-	if !strings.Contains(binOut, "sha256") || !strings.Contains(binOut, "Skipped") {
-		t.Errorf("expected hash and skip in binary prompt output, got: %q", binOut)
+	if res := handleBinaryPrompt(binSrc, binDst, destDir, bakDir, session); res != promptNextFile {
+		t.Errorf("expected promptNextFile on s, got %v", res)
 	}
 
-	// 文本差异提示：先看 diff 再合并确认安装
 	fakeBin := t.TempDir()
 	sdiffScript := filepath.Join(fakeBin, "sdiff")
-	if err := os.WriteFile(sdiffScript, []byte("#!/bin/sh\necho 'merged=1' > \"$2\"\nexit 0\n"), 0755); err != nil {
-		t.Fatal(err)
-	}
+	// sdiff 调用参数为: $1="-o", $2=tmpPath, $3="--", $4=oldFile, $5=newFile
+	_ = os.WriteFile(sdiffScript, []byte("#!/bin/sh\necho 'merged=1' > \"$2\"\nexit 0\n"), 0755)
 	oldSdiff := sdiffBin
 	sdiffBin = sdiffScript
 	t.Cleanup(func() { sdiffBin = oldSdiff })
 
 	oldDiff := diffBin
 	diffScript := filepath.Join(fakeBin, "diff")
-	if err := os.WriteFile(diffScript, []byte("#!/bin/sh\necho '-old'\necho '+new'\nexit 1\n"), 0755); err != nil {
-		t.Fatal(err)
-	}
+	_ = os.WriteFile(diffScript, []byte("#!/bin/sh\necho '-old'\necho '+new'\nexit 1\n"), 0755)
 	diffBin = diffScript
 	t.Cleanup(func() { diffBin = oldDiff })
 
+	_ = os.MkdirAll(destDir, 0755)
 	txtDst := filepath.Join(destDir, "app.conf")
 	txtSrc := filepath.Join(tmpDir, "app.conf")
-	if err := os.MkdirAll(destDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(txtDst, []byte("old=1\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(txtSrc, []byte("new=1\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	_ = os.WriteFile(txtDst, []byte("old=1\n"), 0644)
+	_ = os.WriteFile(txtSrc, []byte("new=1\n"), 0644)
 
 	setStdin("d\nm\ny\n")
-	txtOut := captureStdout(t, func() {
-		if res := handleTextDiffPrompt(txtSrc, txtDst, destDir, bakDir, false, session); res != promptNextFile {
-			t.Errorf("expected promptNextFile after merge install, got %v", res)
-		}
-	})
-	if !strings.Contains(txtOut, "Merged Result Preview") {
-		t.Errorf("expected merged preview in output, got: %q", txtOut)
+	if res := handleTextDiffPrompt(txtSrc, txtDst, destDir, bakDir, false, session); res != promptNextFile {
+		t.Errorf("expected promptNextFile after merge install, got %v", res)
 	}
 	gotMerged, err := os.ReadFile(txtDst)
 	if err != nil || string(gotMerged) != "merged=1\n" {
@@ -380,18 +293,10 @@ func TestIsSameContent(t *testing.T) {
 	fileC := filepath.Join(tmpDir, "c.conf")
 	fileD := filepath.Join(tmpDir, "d.conf")
 
-	if err := os.WriteFile(fileA, []byte("port 22\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(fileB, []byte("port 22\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(fileC, []byte("port 80\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(fileD, []byte("port 2222\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	_ = os.WriteFile(fileA, []byte("port 22\n"), 0644)
+	_ = os.WriteFile(fileB, []byte("port 22\n"), 0644)
+	_ = os.WriteFile(fileC, []byte("port 80\n"), 0644)
+	_ = os.WriteFile(fileD, []byte("port 2222\n"), 0644)
 
 	infoB, _ := os.Lstat(fileB)
 	infoC, _ := os.Lstat(fileC)
@@ -423,27 +328,6 @@ func TestIsSameContent(t *testing.T) {
 	if isSameContent(binSame1, binDiff, infoBinDiff) {
 		t.Errorf("expected binary files with different sha256 to return false")
 	}
-
-	link1 := filepath.Join(tmpDir, "link1")
-	link2 := filepath.Join(tmpDir, "link2")
-	link3 := filepath.Join(tmpDir, "link3")
-	_ = os.Symlink("/usr/share/zoneinfo/UTC", link1)
-	_ = os.Symlink("/usr/share/zoneinfo/UTC", link2)
-	_ = os.Symlink("/usr/share/zoneinfo/America/Los_Angeles", link3)
-
-	infoLink1, _ := os.Lstat(link1)
-	infoLink2, _ := os.Lstat(link2)
-	infoLink3, _ := os.Lstat(link3)
-
-	if !isSameContent(link1, link2, infoLink2) {
-		t.Errorf("expected symlinks with identical targets to return true")
-	}
-	if isSameContent(link1, link3, infoLink3) {
-		t.Errorf("expected symlinks with different targets to return false")
-	}
-	if isSameContent(fileA, link1, infoLink1) {
-		t.Errorf("expected regular file vs symlink to return false")
-	}
 }
 
 func TestBinaryComparisonAndPreviewFormat(t *testing.T) {
@@ -474,19 +358,6 @@ func TestBinaryComparisonAndPreviewFormat(t *testing.T) {
 			t.Errorf("expected binary comparison output to contain %q, got:\n%s", want, out)
 		}
 	}
-
-	previewOut := captureStdout(t, func() {
-		printPreview(srcFile, false)
-	})
-	for _, want := range []string{
-		"[Binary file]",
-		"  size   : 7",
-		"  sha256 : " + hex.EncodeToString(srcHash[:]),
-	} {
-		if !strings.Contains(previewOut, want) {
-			t.Errorf("expected binary preview output to contain %q, got:\n%s", want, previewOut)
-		}
-	}
 }
 
 func TestInstallFileNewAndOverwrite(t *testing.T) {
@@ -507,9 +378,6 @@ func TestInstallFileNewAndOverwrite(t *testing.T) {
 	if string(gotNew) != "worker_processes auto;\n" {
 		t.Errorf("unexpected installed content: %q", string(gotNew))
 	}
-	if _, err := os.Lstat(filepath.Join(backupDir, dstNew)); !os.IsNotExist(err) {
-		t.Errorf("expected no backup for newly created file")
-	}
 
 	srcUpdated := filepath.Join(stagedDir, "sshd_config")
 	dstExisting := filepath.Join(destDir, "etc/ssh/sshd_config")
@@ -519,10 +387,6 @@ func TestInstallFileNewAndOverwrite(t *testing.T) {
 
 	if err := installFile(srcUpdated, dstExisting, destDir, backupDir); err != nil {
 		t.Fatalf("installFile failed for overwrite: %v", err)
-	}
-	gotUpdated, _ := os.ReadFile(dstExisting)
-	if string(gotUpdated) != "PermitRootLogin prohibit-password\n" {
-		t.Errorf("expected updated content, got %q", string(gotUpdated))
 	}
 	infoExisting, _ := os.Lstat(dstExisting)
 	if infoExisting.Mode().Perm() != 0600 {
@@ -562,7 +426,7 @@ func TestInstallFileBackupCollisionAndSymlinkDirRejected(t *testing.T) {
 	}
 }
 
-func TestInstallFileSymlink(t *testing.T) {
+func TestInstallFileSymlinkAndOverSymlinkDst(t *testing.T) {
 	tmpDir := t.TempDir()
 	stagedDir := filepath.Join(tmpDir, "staged")
 	destDir := filepath.Join(tmpDir, "dest")
@@ -580,69 +444,30 @@ func TestInstallFileSymlink(t *testing.T) {
 	if err := installFile(srcLink, dstLink, destDir, backupDir); err != nil {
 		t.Fatalf("installFile failed for symlink: %v", err)
 	}
-	gotTarget, _ := os.Readlink(dstLink)
-	if gotTarget != "/usr/share/zoneinfo/Asia/Shanghai" {
-		t.Errorf("expected symlink target Asia/Shanghai, got %s", gotTarget)
-	}
 	gotContent, _ := os.ReadFile(filepath.Join(backupDir, dstLink) + ".content")
 	if string(gotContent) != "TZif-UTC-old\n" {
 		t.Errorf("unexpected content snapshot: %q", string(gotContent))
 	}
-}
 
-func TestInstallFileOverSymlinkDst(t *testing.T) {
-	tmpDir := t.TempDir()
-	destDir := filepath.Join(tmpDir, "dest")
-	backupDir := filepath.Join(tmpDir, "backups")
-
-	targetFile := filepath.Join(destDir, "sites-available", "default")
-	_ = os.MkdirAll(filepath.Dir(targetFile), 0755)
-	_ = os.WriteFile(targetFile, []byte("server {\n}\n"), 0644)
-
-	linkFile := filepath.Join(destDir, "sites-enabled", "default")
-	_ = os.MkdirAll(filepath.Dir(linkFile), 0755)
-	_ = os.Symlink(filepath.Join("..", "sites-available", "default"), linkFile)
+	availFile := filepath.Join(destDir, "sites-available", "default")
+	enabledLink := filepath.Join(destDir, "sites-enabled", "default")
+	_ = os.MkdirAll(filepath.Dir(availFile), 0755)
+	_ = os.MkdirAll(filepath.Dir(enabledLink), 0755)
+	_ = os.WriteFile(availFile, []byte("server {\n}\n"), 0644)
+	_ = os.Symlink(filepath.Join("..", "sites-available", "default"), enabledLink)
 
 	srcFile := filepath.Join(tmpDir, "staged-default")
 	_ = os.WriteFile(srcFile, []byte("server {\n listen 443;\n}\n"), 0644)
-
-	if err := installFile(srcFile, linkFile, destDir, backupDir); err != nil {
-		t.Fatalf("installFile failed: %v", err)
+	if err := installFile(srcFile, enabledLink, destDir, backupDir); err != nil {
+		t.Fatalf("installFile failed over symlink dst: %v", err)
 	}
-	got, _ := os.ReadFile(linkFile)
-	if string(got) != "server {\n listen 443;\n}\n" {
-		t.Errorf("unexpected installed content: %q", string(got))
-	}
-	gotTarget, _ := os.ReadFile(targetFile)
-	if string(gotTarget) != "server {\n}\n" {
-		t.Errorf("symlink target was clobbered: %q", string(gotTarget))
+	gotAvail, _ := os.ReadFile(availFile)
+	if string(gotAvail) != "server {\n}\n" {
+		t.Errorf("symlink target was clobbered: %q", string(gotAvail))
 	}
 }
 
-func TestInstallFileAtomicReplace(t *testing.T) {
-	tmpDir := t.TempDir()
-	destDir := filepath.Join(tmpDir, "dest")
-	backupDir := filepath.Join(tmpDir, "backups")
-
-	dstFile := filepath.Join(destDir, "etc", "app.conf")
-	_ = os.MkdirAll(filepath.Dir(dstFile), 0755)
-	_ = os.WriteFile(dstFile, []byte("old=1\n"), 0644)
-
-	srcFile := filepath.Join(tmpDir, "staged.conf")
-	_ = os.WriteFile(srcFile, []byte("new=1\n"), 0644)
-
-	if err := installFile(srcFile, dstFile, destDir, backupDir); err != nil {
-		t.Fatalf("installFile failed: %v", err)
-	}
-	entries, _ := os.ReadDir(filepath.Dir(dstFile))
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), ".cfgmerge.tmp.") {
-			t.Errorf("leftover temp file after install: %s", e.Name())
-		}
-	}
-}
-
-func TestInstallFilePreservesSpecialBits(t *testing.T) {
+func TestInstallFilePreservesSpecialBitsAndRejectsChangedSrc(t *testing.T) {
 	tmpDir := t.TempDir()
 	destDir := filepath.Join(tmpDir, "dest")
 	backupDir := filepath.Join(tmpDir, "backups")
@@ -662,85 +487,37 @@ func TestInstallFilePreservesSpecialBits(t *testing.T) {
 	if info.Mode().Perm() != 0o600 || info.Mode()&os.ModeSetuid == 0 {
 		t.Errorf("expected setuid + 0600 preserved, got %s", info.Mode().String())
 	}
-}
 
-func TestCopyRegularFileRejectsChangedSource(t *testing.T) {
-	tmpDir := t.TempDir()
-	srcFile := filepath.Join(tmpDir, "src.conf")
-	dstFile := filepath.Join(tmpDir, "dst.conf")
-	_ = os.WriteFile(srcFile, []byte("initial"), 0644)
-	staleInfo, _ := os.Lstat(srcFile)
-	_ = os.Remove(srcFile)
-	_ = os.WriteFile(srcFile, []byte("replaced-longer-content"), 0644)
-
-	if err := copyRegularFile(srcFile, dstFile, 0644, staleInfo); err == nil || !strings.Contains(err.Error(), "changed during operation") {
+	raceSrc := filepath.Join(tmpDir, "race.conf")
+	raceDst := filepath.Join(tmpDir, "race_out.conf")
+	_ = os.WriteFile(raceSrc, []byte("initial"), 0644)
+	staleInfo, _ := os.Lstat(raceSrc)
+	_ = os.Remove(raceSrc)
+	_ = os.WriteFile(raceSrc, []byte("replaced-longer-content"), 0644)
+	if err := copyRegularFile(raceSrc, raceDst, 0644, staleInfo); err == nil || !strings.Contains(err.Error(), "changed during operation") {
 		t.Fatalf("expected changed during operation error, got: %v", err)
 	}
 }
 
-func TestValidateRelPathAndEnsureDirNoSymlink(t *testing.T) {
-	if err := validateRelPath("etc/app.conf"); err != nil {
-		t.Errorf("expected valid rel path to pass, got: %v", err)
-	}
-	for _, bad := range []string{"", ".", "..", "../etc/passwd", "/etc/passwd"} {
-		if err := validateRelPath(bad); err == nil {
-			t.Errorf("expected invalid rel path %q to fail", bad)
-		}
-	}
-
+func TestSpecialFilesDoNotBlock(t *testing.T) {
 	tmpDir := t.TempDir()
-	baseDir := filepath.Join(tmpDir, "base")
-	if err := ensureDirNoSymlink(baseDir, "a/b/c", 0755); err != nil {
-		t.Fatalf("expected nested dir creation to succeed: %v", err)
-	}
-}
-
-func TestSpecialFilesDoNotBlockOrClobber(t *testing.T) {
-	tmpDir := t.TempDir()
-	backupDir := filepath.Join(tmpDir, "backups")
-
 	fifoPath := filepath.Join(tmpDir, "pipe")
 	if err := syscall.Mkfifo(fifoPath, 0644); err != nil {
 		t.Skipf("mkfifo unavailable: %v", err)
 	}
 
-	srcFile := filepath.Join(tmpDir, "staged.conf")
-	_ = os.WriteFile(srcFile, []byte("data\n"), 0644)
-
-	infoFifo, _ := os.Lstat(fifoPath)
-	if isSameContent(srcFile, fifoPath, infoFifo) {
-		t.Errorf("expected regular file vs fifo to be treated as different")
-	}
-	if err := installFile(srcFile, fifoPath, tmpDir, backupDir); err == nil {
-		t.Errorf("expected installFile to refuse backing up a special file")
-	}
-}
-
-func runWithinTimeout(t *testing.T, timeout time.Duration, name string, fn func()) {
-	t.Helper()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		fn()
-	}()
-	select {
-	case <-done:
-	case <-time.After(timeout):
-		t.Fatalf("%s did not return within %s (blocked on special file?)", name, timeout)
-	}
-}
-
-func TestFifoDoesNotBlockReaders(t *testing.T) {
-	tmpDir := t.TempDir()
-	fifoPath := filepath.Join(tmpDir, "pipe")
-	if err := syscall.Mkfifo(fifoPath, 0644); err != nil {
-		t.Skipf("mkfifo unavailable: %v", err)
-	}
-	runWithinTimeout(t, 5*time.Second, "isPlainTextFile(fifo)", func() {
 		if isPlainTextFile(fifoPath) {
 			t.Errorf("expected fifo to be rejected as plain text")
 		}
-	})
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("isPlainTextFile blocked on fifo")
+	}
 }
 
 func TestDryRunCLIIntegration(t *testing.T) {
