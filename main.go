@@ -314,7 +314,7 @@ func isPlainTextFile(path string) bool {
 		return true
 	}
 
-	f, err := os.Open(path)
+	f, err := openRegularFile(path)
 	if err != nil {
 		return false
 	}
@@ -396,8 +396,29 @@ func modeOctal(m fs.FileMode) string {
 	return fmt.Sprintf("%04o", bits)
 }
 
+// openRegularFile 以 O_NONBLOCK 打开文件，并用 fstat 复核 fd 本身仍是普通文件。
+// 仅靠 Lstat 预检存在 TOCTOU：若在 Lstat 与 open 之间被并发替换为 FIFO/设备，
+// 普通 open 的读端会在无写者 FIFO 上永久阻塞；O_NONBLOCK 让 open 立即返回，
+// 再由 fstat（无 TOCTOU）判定类型。O_NONBLOCK 对普通文件的读写语义无影响。
+func openRegularFile(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	finfo, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if !finfo.Mode().IsRegular() {
+		f.Close()
+		return nil, fmt.Errorf("%s: not a regular file (mode %s)", path, finfo.Mode().String())
+	}
+	return f, nil
+}
+
 func sha256File(path string) (string, error) {
-	f, err := os.Open(path)
+	f, err := openRegularFile(path)
 	if err != nil {
 		return "", err
 	}
@@ -480,7 +501,7 @@ func printPreview(path string, maxLines int) {
 		return
 	}
 
-	f, err := os.Open(path)
+	f, err := openRegularFile(path)
 	if err != nil {
 		fmt.Printf("  (preview unavailable: %v)\n", err)
 		return
@@ -691,16 +712,28 @@ func copyEntry(src, dst string, info fs.FileInfo) error {
 		}
 		// 备份链接本身的同时，把链接目标的当前内容快照到 <备份路径>.content，
 		// 避免目标文件日后变化导致备份失真；目标缺失或指向特殊文件（如 /dev/zero）时跳过快照
-		tinfo, serr := os.Stat(src)
-		if serr != nil || !tinfo.Mode().IsRegular() {
+		in, err := openRegularFile(src)
+		if err != nil {
 			return nil
 		}
-		content, rerr := os.ReadFile(src)
-		if rerr != nil {
+		defer in.Close()
+		finfo, err := in.Stat()
+		if err != nil {
 			return nil
 		}
-		if werr := os.WriteFile(dst+".content", content, tinfo.Mode().Perm()); werr != nil {
-			fmt.Fprintf(os.Stderr, "  -> Warning: failed to snapshot symlink target content: %v\n", werr)
+		out, err := os.OpenFile(dst+".content", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, finfo.Mode().Perm())
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "  -> Warning: failed to snapshot symlink target content: %v\n", err)
+			return nil
+		}
+		if _, err := io.Copy(out, in); err != nil {
+			out.Close()
+			os.Remove(dst + ".content")
+			fmt.Fprintf(os.Stderr, "  -> Warning: failed to snapshot symlink target content: %v\n", err)
+			return nil
+		}
+		if err := out.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "  -> Warning: failed to snapshot symlink target content: %v\n", err)
 		}
 		return nil
 	}
@@ -711,7 +744,7 @@ func copyEntry(src, dst string, info fs.FileInfo) error {
 }
 
 func copyRegularFile(src, dst string, mode fs.FileMode) error {
-	in, err := os.Open(src)
+	in, err := openRegularFile(src)
 	if err != nil {
 		return err
 	}

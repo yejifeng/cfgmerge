@@ -13,6 +13,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // captureFile 在 goroutine 中并发读取管道，避免被捕获输出超过 64KB 管道缓冲区时死锁
@@ -654,6 +655,141 @@ func TestSpecialFilesDoNotBlockOrClobber(t *testing.T) {
 		t.Errorf("expected installFile to refuse installing a special file as source")
 	} else if !strings.Contains(err.Error(), "special file") {
 		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+// runWithinTimeout 在独立 goroutine 中运行 fn，超过 timeout 未返回则判定为阻塞。
+// 用于回归“open 无写者 FIFO 永久阻塞”类问题；阻塞的 goroutine 滞留到测试进程退出时回收。
+func runWithinTimeout(t *testing.T, timeout time.Duration, name string, fn func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		t.Fatalf("%s did not return within %s (blocked on special file?)", name, timeout)
+	}
+}
+
+func TestFifoDoesNotBlockReaders(t *testing.T) {
+	tmpDir := t.TempDir()
+	fifoPath := filepath.Join(tmpDir, "pipe")
+	if err := syscall.Mkfifo(fifoPath, 0644); err != nil {
+		t.Skipf("mkfifo unavailable: %v", err)
+	}
+
+	runWithinTimeout(t, 5*time.Second, "isPlainTextFile(fifo)", func() {
+		if isPlainTextFile(fifoPath) {
+			t.Errorf("expected fifo to be rejected as plain text")
+		}
+	})
+
+	runWithinTimeout(t, 5*time.Second, "sha256File(fifo)", func() {
+		if _, err := sha256File(fifoPath); err == nil {
+			t.Errorf("expected sha256File on fifo to fail, got nil error")
+		}
+	})
+
+	runWithinTimeout(t, 5*time.Second, "openRegularFile(fifo)", func() {
+		f, err := openRegularFile(fifoPath)
+		if err == nil {
+			f.Close()
+			t.Errorf("expected openRegularFile on fifo to fail")
+		} else if !strings.Contains(err.Error(), "not a regular file") {
+			t.Errorf("unexpected error: %v", err)
+		}
+	})
+
+	// copyRegularFile 的源被换成 FIFO：报错返回且不得在目标路径留下半成品
+	dst := filepath.Join(tmpDir, "copied.bin")
+	runWithinTimeout(t, 5*time.Second, "copyRegularFile(fifo src)", func() {
+		if err := copyRegularFile(fifoPath, dst, 0644); err == nil {
+			t.Errorf("expected copyRegularFile with fifo source to fail")
+		}
+	})
+	if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+		t.Errorf("copyRegularFile must not create dst when source open fails")
+	}
+}
+
+func TestSymlinkSnapshotStreamsTargetContent(t *testing.T) {
+	tmpDir := t.TempDir()
+	backupDir := filepath.Join(tmpDir, "backups")
+	if err := os.MkdirAll(backupDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 目标体积超过 io.Copy 的 32KB 单次缓冲，验证流式复制内容完整
+	target := filepath.Join(tmpDir, "target.conf")
+	want := bytes.Repeat([]byte("0123456789abcdef"), 4096)
+	if err := os.WriteFile(target, want, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	srcLink := filepath.Join(tmpDir, "service.link")
+	if err := os.Symlink(target, srcLink); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(srcLink)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bakLink := filepath.Join(backupDir, "service.link")
+	runWithinTimeout(t, 5*time.Second, "copyEntry(symlink)", func() {
+		if err := copyEntry(srcLink, bakLink, info); err != nil {
+			t.Errorf("copyEntry failed: %v", err)
+		}
+	})
+
+	if bakTarget, err := os.Readlink(bakLink); err != nil || bakTarget != target {
+		t.Errorf("expected backup link -> %s, got %q (err: %v)", target, bakTarget, err)
+	}
+	snap, err := os.ReadFile(bakLink + ".content")
+	if err != nil {
+		t.Fatalf("expected .content snapshot: %v", err)
+	}
+	if !bytes.Equal(snap, want) {
+		t.Errorf("snapshot content mismatch: got %d bytes, want %d bytes", len(snap), len(want))
+	}
+}
+
+func TestSymlinkSnapshotSkipsFifoTarget(t *testing.T) {
+	tmpDir := t.TempDir()
+	backupDir := filepath.Join(tmpDir, "backups")
+	if err := os.MkdirAll(backupDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	fifoPath := filepath.Join(tmpDir, "pipe")
+	if err := syscall.Mkfifo(fifoPath, 0644); err != nil {
+		t.Skipf("mkfifo unavailable: %v", err)
+	}
+
+	srcLink := filepath.Join(tmpDir, "service.link")
+	if err := os.Symlink(fifoPath, srcLink); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(srcLink)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bakLink := filepath.Join(backupDir, "service.link")
+	runWithinTimeout(t, 5*time.Second, "copyEntry(symlink->fifo)", func() {
+		if err := copyEntry(srcLink, bakLink, info); err != nil {
+			t.Errorf("copyEntry failed: %v", err)
+		}
+	})
+
+	if bakTarget, err := os.Readlink(bakLink); err != nil || bakTarget != fifoPath {
+		t.Errorf("expected backup link -> %s, got %q (err: %v)", fifoPath, bakTarget, err)
+	}
+	if _, err := os.Lstat(bakLink + ".content"); !os.IsNotExist(err) {
+		t.Errorf("fifo target must not produce a .content snapshot")
 	}
 }
 
