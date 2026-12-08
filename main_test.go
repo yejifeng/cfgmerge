@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -50,6 +51,16 @@ func mustLstat(t *testing.T, path string) os.FileInfo {
 		t.Fatalf("Lstat(%s): %v", path, err)
 	}
 	return info
+}
+
+// setMaxSnapBytesForTest 临时调整符号链接快照大小上限，并在测试结束时自动恢复。
+func setMaxSnapBytesForTest(t *testing.T, limit int64) {
+	t.Helper()
+	prev := maxSymlinkSnapBytes
+	maxSymlinkSnapBytes = limit
+	t.Cleanup(func() {
+		maxSymlinkSnapBytes = prev
+	})
 }
 
 // withStdin 在 fn 执行期间临时替换 os.Stdin 为预设输入管道，并在结束后恢复。
@@ -643,9 +654,7 @@ func TestSnapshotSymlinkTargetEdgeCases(t *testing.T) {
 		t.Errorf("expected error when snapshot file already exists")
 	}
 
-	oldLimit := maxSymlinkSnapBytes
-	maxSymlinkSnapBytes = 4
-	t.Cleanup(func() { maxSymlinkSnapBytes = oldLimit })
+	setMaxSnapBytesForTest(t, 4)
 
 	oversizedSnap := filepath.Join(tmpDir, "oversized.snap")
 	if err := snapshotSymlinkTarget(validLink, oversizedSnap); err == nil || !strings.Contains(err.Error(), "exceeds snapshot limit") {
@@ -664,9 +673,7 @@ func TestSnapshotSymlinkTargetGrewBeyondLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	oldLimit := maxSymlinkSnapBytes
-	maxSymlinkSnapBytes = 4
-	t.Cleanup(func() { maxSymlinkSnapBytes = oldLimit })
+	setMaxSnapBytesForTest(t, 4)
 
 	// 在写入快照期间追加字节超过上限（4 -> 6 字节），验证超限检查与残留清理。
 	mustWrite(t, target, []byte("abcdef"), 0o600)
@@ -971,9 +978,13 @@ func TestApplyOwnershipAndModeAndPreviewMeta(t *testing.T) {
 	target := filepath.Join(tmpDir, "owned.conf")
 	mustWrite(t, target, []byte("hello\n"), 0o640)
 
+	var appliedOK bool
 	errOut := captureStderr(t, func() {
-		applyOwnershipAndMode(target, os.Geteuid(), os.Getegid(), 0o600, "apply test ownership")
+		appliedOK = applyOwnershipAndMode(target, os.Geteuid(), os.Getegid(), 0o600, "apply test ownership")
 	})
+	if !appliedOK {
+		t.Fatalf("expected applyOwnershipAndMode to return true")
+	}
 	if errOut != "" {
 		t.Fatalf("expected no stderr warnings when setting current uid/gid and mode 0600, got: %q", errOut)
 	}
@@ -994,6 +1005,86 @@ func TestApplyOwnershipAndModeAndPreviewMeta(t *testing.T) {
 	})
 	if !strings.Contains(out, "[Binary file]") || !strings.Contains(out, hex.EncodeToString(sum[:])) {
 		t.Errorf("expected binary preview with cached sha256, got:\n%s", out)
+	}
+}
+
+// TestEOFAbortHelperProcess 作为子进程入口，在空 stdin 下触发 promptAction EOF 中止路径。
+func TestEOFAbortHelperProcess(t *testing.T) {
+	if os.Getenv("CFGMERGE_TEST_EOF_ABORT") != "1" {
+		return
+	}
+	session := &termSession{allTemps: make(map[string]struct{})}
+	withStdin(t, "", func() {
+		_ = promptAction("Action > ", session)
+	})
+}
+
+// TestAbortWritesToStderrAndMetadataIncompleteNotice 验证中止提示写入 stderr，以及元数据还原不完整时的诚实状态提示。
+func TestAbortWritesToStderrAndMetadataIncompleteNotice(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestEOFAbortHelperProcess$")
+	cmd.Env = append(os.Environ(), "CFGMERGE_TEST_EOF_ABORT=1")
+
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+
+	err := cmd.Run()
+	if err == nil {
+		t.Fatalf("expected EOF abort subprocess to exit with non-zero status")
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("expected exit code 1 from EOF abort subprocess, got: %v", err)
+	}
+	if strings.Contains(outBuf.String(), "Input stream closed (EOF)") {
+		t.Errorf("expected EOF abort message not to be written to stdout, got: %q", outBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "Input stream closed (EOF)") {
+		t.Errorf("expected EOF abort message on stderr, got: %q", errBuf.String())
+	}
+
+	tmpDir := t.TempDir()
+	destDir := filepath.Join(tmpDir, "dest")
+	dstFile := filepath.Join(destDir, "etc", "app.conf")
+	mustMkdir(t, filepath.Dir(dstFile))
+	mustWrite(t, dstFile, []byte("old=1\n"), 0o600)
+
+	srcFile := filepath.Join(tmpDir, "staged.conf")
+	mustWrite(t, srcFile, []byte("new=1\n"), 0o644)
+
+	if os.Geteuid() != 0 {
+		badUID := os.Geteuid() + 1
+		if badUID == 0 {
+			badUID = 1000
+		}
+
+		origLstat := mustLstat(t, dstFile)
+		srcLstat := mustLstat(t, srcFile)
+
+		origMeta := fileModeMeta{
+			valid: true,
+			mode:  origLstat.Mode(),
+			uid:   badUID,
+			gid:   os.Getegid(),
+		}
+
+		var stdOut string
+		errOut := captureStderr(t, func() {
+			stdOut = captureStdout(t, func() {
+				if err := installRegularEntry(srcFile, dstFile, srcLstat, origMeta, true); err != nil {
+					t.Fatalf("installRegularEntry failed: %v", err)
+				}
+			})
+		})
+		if !strings.Contains(errOut, "preserve ownership failed") {
+			t.Errorf("expected ownership warning on stderr, got: %q", errOut)
+		}
+		if strings.Contains(stdOut, "Updated and preserved metadata") {
+			t.Errorf("should not claim metadata was preserved when restoration failed, got:\n%s", stdOut)
+		}
+		if !strings.Contains(stdOut, "metadata restoration was incomplete") {
+			t.Errorf("expected incomplete metadata notice on stdout, got:\n%s", stdOut)
+		}
 	}
 }
 
@@ -1108,9 +1199,7 @@ func TestOpenTargetRegularFileAndSnapshotEdgeCases(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	prevLimit := maxSymlinkSnapBytes
-	maxSymlinkSnapBytes = 4
-	defer func() { maxSymlinkSnapBytes = prevLimit }()
+	setMaxSnapBytesForTest(t, 4)
 
 	if err := snapshotSymlinkTarget(bigLink, filepath.Join(tmpDir, "big.snap")); err == nil {
 		t.Fatal("expected snapshotSymlinkTarget to fail when target exceeds maxSymlinkSnapBytes")

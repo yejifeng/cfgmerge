@@ -353,17 +353,19 @@ func (s *termSession) cleanupAll() {
 }
 
 // abortWithMessage 使用 exitOnce 保证信号处理与输入中止路径并发触发时不会重入或乱序退出。
-// 先执行终端恢复与临时文件清理，再输出消息并退出，避免信号与交互线程并发打印时交错。
+// 先执行终端恢复与临时文件清理，再将中止提示写入标准错误（stderr）并退出，
+// 避免中止信息污染标准输出（stdout）或在重定向/管道场景下与正常输出混杂。
 func (s *termSession) abortWithMessage(msg string, code int) {
 	if s == nil {
-		fmt.Println(msg)
+		fmt.Fprintln(os.Stderr, msg)
 		os.Exit(code)
 	}
 	s.exitOnce.Do(func() {
 		s.disableRawInput()
 		s.cleanupAll()
 		s.removeMergeTmpDirIfEmpty()
-		fmt.Println(msg)
+		// 中止/异常中断说明属于诊断与终止提示，统一输出到 stderr 以保持 stdout 整洁。
+		fmt.Fprintln(os.Stderr, msg)
 		os.Exit(code)
 	})
 }
@@ -1487,15 +1489,18 @@ func metaFromStatInfo(info fs.FileInfo, stripSpecial bool) fileModeMeta {
 	}
 }
 
-// applyOwnershipAndMode 向目标文件应用属主与权限位，并在失败时输出统一格式告警。
-func applyOwnershipAndMode(path string, uid, gid int, mode fs.FileMode, label string) {
+// applyOwnershipAndMode 向目标文件应用属主与权限位，并返回是否完整还原元数据。
+// 任一步骤失败均输出明确告警，避免在未成功还原时误报元数据已完整保留。
+func applyOwnershipAndMode(path string, uid, gid int, mode fs.FileMode, label string) bool {
 	if err := os.Chown(path, uid, gid); err != nil {
 		fmt.Fprintf(os.Stderr, "  -> Warning: %s failed (%d:%d): %v (mode %s)\n", label, uid, gid, err, modeOctal(mode))
-		return
+		return false
 	}
 	if err := os.Chmod(path, mode); err != nil {
 		fmt.Fprintf(os.Stderr, "  -> Warning: failed to restore permission bits (%s): %v\n", modeOctal(mode), err)
+		return false
 	}
+	return true
 }
 
 // specialBits 提取 setuid / setgid / sticky 特殊权限位。
@@ -1858,6 +1863,65 @@ func installFile(src, dst, destRoot, backupRoot string) error {
 	return installFileWithOptions(src, dst, destRoot, backupRoot, true)
 }
 
+// installSymlinkEntry 安装符号链接条目；覆盖已有目标时先在同目录创建临时符号链接再原子 Rename，
+// 避免直接 os.Symlink 报 EEXIST 或写穿原目标。
+func installSymlinkEntry(src, dst string, exists bool) error {
+	target, err := os.Readlink(src)
+	if err != nil {
+		return fmt.Errorf("read staged symlink: %w", err)
+	}
+	if exists {
+		tmpLinkPath, terr := createTempSymlink(filepath.Dir(dst), target)
+		if terr != nil {
+			return terr
+		}
+		if err := os.Rename(tmpLinkPath, dst); err != nil {
+			_ = os.Remove(tmpLinkPath)
+			return fmt.Errorf("replace destination with symlink: %w", err)
+		}
+	} else if err := os.Symlink(target, dst); err != nil {
+		return err
+	}
+	fmt.Printf("  -> Installed symlink: %s -> %s\n", dst, sanitizeText(target))
+	return nil
+}
+
+// installRegularEntry 安装普通文件并处理目标权限/属主继承与状态提示：
+// 当覆盖已有文件时，只有属主与权限位均成功还原才报告“已完整保留元数据”，否则明确提示部分降级。
+func installRegularEntry(src, dst string, srcLstat fs.FileInfo, origMeta fileModeMeta, stripSpecialBits bool) error {
+	if !srcLstat.Mode().IsRegular() {
+		return fmt.Errorf("refusing to install special file (mode %s)", srcLstat.Mode().String())
+	}
+
+	// 覆盖已有文件时继承原文件的权限位（按需剥离特权位）；新建文件时使用暂存文件权限位并告警高风险写权限。
+	finalMode := permBits(srcLstat.Mode(), stripSpecialBits)
+	if origMeta.valid {
+		finalMode = permBits(origMeta.mode, stripSpecialBits)
+	} else if hasGroupOrWorldWritable(finalMode) {
+		fmt.Fprintf(os.Stderr, "  -> Warning: installing group/world-writable file (mode %s) from staged: %s\n", modeOctal(finalMode), dst)
+	}
+
+	if err := copyRegularFile(src, dst, finalMode, srcLstat); err != nil {
+		return err
+	}
+
+	if origMeta.valid {
+		if applyOwnershipAndMode(dst, origMeta.uid, origMeta.gid, finalMode, "preserve ownership") {
+			fmt.Printf("  -> Updated and preserved metadata (%s, %d:%d)\n", modeOctal(finalMode), origMeta.uid, origMeta.gid)
+		} else {
+			fmt.Printf("  -> Updated file content, but metadata restoration was incomplete (target mode %s, %d:%d)\n", modeOctal(finalMode), origMeta.uid, origMeta.gid)
+		}
+	} else {
+		if os.Geteuid() == 0 {
+			if err := os.Chown(dst, 0, 0); err != nil {
+				fmt.Fprintf(os.Stderr, "  -> Warning: chown root:root failed: %v\n", err)
+			}
+		}
+		fmt.Printf("  -> Installed new file: %s\n", dst)
+	}
+	return nil
+}
+
 // installFileWithOptions 先备份已有目标（若存在），再将暂存普通文件或符号链接安装到目标路径。
 func installFileWithOptions(src, dst, destRoot, backupRoot string, stripSpecialBits bool) error {
 	if err := ensureParentDir(destRoot, filepath.Dir(dst), 0o755); err != nil {
@@ -1881,54 +1945,9 @@ func installFileWithOptions(src, dst, destRoot, backupRoot string, stripSpecialB
 	}
 
 	if srcLstat.Mode()&os.ModeSymlink != 0 {
-		target, err := os.Readlink(src)
-		if err != nil {
-			return fmt.Errorf("read staged symlink: %w", err)
-		}
-		// 覆盖已有条目时先创建临时符号链接再 Rename，避免直接 os.Symlink 报 EEXIST 或写穿目标。
-		if exists {
-			tmpLinkPath, terr := createTempSymlink(filepath.Dir(dst), target)
-			if terr != nil {
-				return terr
-			}
-			if err := os.Rename(tmpLinkPath, dst); err != nil {
-				_ = os.Remove(tmpLinkPath)
-				return fmt.Errorf("replace destination with symlink: %w", err)
-			}
-		} else if err := os.Symlink(target, dst); err != nil {
-			return err
-		}
-		fmt.Printf("  -> Installed symlink: %s -> %s\n", dst, sanitizeText(target))
-		return nil
+		return installSymlinkEntry(src, dst, exists)
 	}
-
-	if !srcLstat.Mode().IsRegular() {
-		return fmt.Errorf("refusing to install special file (mode %s)", srcLstat.Mode().String())
-	}
-
-	finalMode := permBits(srcLstat.Mode(), stripSpecialBits)
-	if origMeta.valid {
-		finalMode = permBits(origMeta.mode, stripSpecialBits)
-	} else if hasGroupOrWorldWritable(finalMode) {
-		fmt.Fprintf(os.Stderr, "  -> Warning: installing group/world-writable file (mode %s) from staged: %s\n", modeOctal(finalMode), dst)
-	}
-
-	if err := copyRegularFile(src, dst, finalMode, srcLstat); err != nil {
-		return err
-	}
-
-	if origMeta.valid {
-		applyOwnershipAndMode(dst, origMeta.uid, origMeta.gid, finalMode, "preserve ownership")
-		fmt.Printf("  -> Updated and preserved metadata (%s, %d:%d)\n", modeOctal(finalMode), origMeta.uid, origMeta.gid)
-	} else {
-		if os.Geteuid() == 0 {
-			if err := os.Chown(dst, 0, 0); err != nil {
-				fmt.Fprintf(os.Stderr, "  -> Warning: chown root:root failed: %v\n", err)
-			}
-		}
-		fmt.Printf("  -> Installed new file: %s\n", dst)
-	}
-	return nil
+	return installRegularEntry(src, dst, srcLstat, origMeta, stripSpecialBits)
 }
 
 // createTempSymlink 在指定目录生成随机后缀的临时符号链接，用于安全原子替换已有条目。
@@ -2033,7 +2052,7 @@ func copyEntry(src, dst string, info fs.FileInfo) error {
 		return err
 	}
 	if meta := metaFromStatInfo(info, true); meta.valid {
-		applyOwnershipAndMode(dst, meta.uid, meta.gid, safePerm, "preserve backup ownership")
+		_ = applyOwnershipAndMode(dst, meta.uid, meta.gid, safePerm, "preserve backup ownership")
 	}
 	return nil
 }
