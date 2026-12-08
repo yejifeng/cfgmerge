@@ -78,7 +78,7 @@ task clean     # 清理 dist/
 /var/backups/cfgmerge/20261207_153000/etc/ssh/sshd_config
 ```
 
-回滚时把对应文件复制回原位置即可。
+回滚时把对应文件复制回原位置即可。符号链接备份时会保留链接关系本身，并在同名 `.content` 文件（如 `localtime.content`）中额外保存链接目标当时的内容快照，确保回滚数据不随目标文件日后的变化而失真。
 
 ## 测试
 

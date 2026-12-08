@@ -594,7 +594,23 @@ func copyEntry(src, dst string, info fs.FileInfo) error {
 		if err != nil {
 			return err
 		}
-		return os.Symlink(target, dst)
+		if err := os.Symlink(target, dst); err != nil {
+			return err
+		}
+		// 备份链接本身的同时，把链接目标的当前内容快照到 <备份路径>.content，
+		// 避免目标文件日后变化导致备份失真（读取失败如悬空链接则跳过快照）
+		content, rerr := os.ReadFile(src)
+		if rerr != nil {
+			return nil
+		}
+		mode := fs.FileMode(0600)
+		if tinfo, serr := os.Stat(src); serr == nil {
+			mode = tinfo.Mode().Perm()
+		}
+		if werr := os.WriteFile(dst+".content", content, mode); werr != nil {
+			fmt.Fprintf(os.Stderr, "  -> Warning: failed to snapshot symlink target content: %v\n", werr)
+		}
+		return nil
 	}
 	return copyRegularFile(src, dst, info.Mode().Perm())
 }

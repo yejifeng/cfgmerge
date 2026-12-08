@@ -375,7 +375,13 @@ func TestInstallFileSymlink(t *testing.T) {
 	srcLink := filepath.Join(stagedDir, "localtime")
 	dstLink := filepath.Join(destDir, "localtime")
 
-	_ = os.Symlink("/usr/share/zoneinfo/UTC", dstLink)
+	// 目标链接指向本目录下的真实文件，便于验证内容快照
+	targetFile := filepath.Join(tmpDir, "zoneinfo-UTC")
+	if err := os.WriteFile(targetFile, []byte("TZif-UTC-old\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = os.Symlink(targetFile, dstLink)
 	_ = os.Symlink("/usr/share/zoneinfo/Asia/Shanghai", srcLink)
 
 	if err := installFile(srcLink, dstLink, backupDir); err != nil {
@@ -395,8 +401,18 @@ func TestInstallFileSymlink(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected symlink backup at %s: %v", bakLink, err)
 	}
-	if bakTarget != "/usr/share/zoneinfo/UTC" {
-		t.Errorf("expected backed up symlink target UTC, got %s", bakTarget)
+	if bakTarget != targetFile {
+		t.Errorf("expected backed up symlink target %s, got %s", targetFile, bakTarget)
+	}
+
+	// 备份应包含链接目标当时的内容快照
+	contentFile := bakLink + ".content"
+	gotContent, err := os.ReadFile(contentFile)
+	if err != nil {
+		t.Fatalf("expected symlink target content snapshot at %s: %v", contentFile, err)
+	}
+	if string(gotContent) != "TZif-UTC-old\n" {
+		t.Errorf("unexpected content snapshot: %q", string(gotContent))
 	}
 }
 
