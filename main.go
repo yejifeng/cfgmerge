@@ -81,6 +81,107 @@ func resolveToolBin(absolute, name string) string {
 	return absolute
 }
 
+// mergeSession 封装交互过程中尚未安装/清理的 sdiff 合并临时文件生命周期，
+// 替代包级全局变量；输入流关闭（EOF）强制退出或用户中止时清理，避免敏感配置滞留 /tmp
+type mergeSession struct {
+	pendingTmp string
+}
+
+func (m *mergeSession) set(path string) {
+	if m.pendingTmp != "" && m.pendingTmp != path {
+		_ = os.Remove(m.pendingTmp)
+	}
+	m.pendingTmp = path
+}
+
+func (m *mergeSession) detach() {
+	m.pendingTmp = ""
+}
+
+func (m *mergeSession) cleanup() {
+	if m != nil && m.pendingTmp != "" {
+		_ = os.Remove(m.pendingTmp)
+		m.pendingTmp = ""
+	}
+}
+
+func makeBackupRoot(destRoot string) string {
+	ts := time.Now().Format("20060102_150405.000000000")
+	var suffix [4]byte
+	if _, err := rand.Read(suffix[:]); err == nil {
+		ts = ts + "-" + hex.EncodeToString(suffix[:])
+	}
+	return filepath.Join(destRoot, "var/backups/cfgmerge", ts)
+}
+
+func validateRelPath(rel string) error {
+	cleaned := filepath.Clean(rel)
+	if cleaned == "." || cleaned == ".." || filepath.IsAbs(cleaned) ||
+		strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("invalid relative path %q: escapes staged root", rel)
+	}
+	return nil
+}
+
+// ensureDirNoSymlink 以 baseDir 为基准，仅对 subRel 路径组件逐级创建并检查是否含符号链接；
+// baseDir 自身及更上层路径不作符号链接拦截（避免 macOS 下 /var 等外层符号链接误判）。
+func ensureDirNoSymlink(baseDir, subRel string, perm fs.FileMode) error {
+	cleanBase := filepath.Clean(baseDir)
+	info, err := os.Lstat(cleanBase)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return err
+		}
+		if mkErr := os.MkdirAll(cleanBase, perm); mkErr != nil {
+			return mkErr
+		}
+	} else if !info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+		return fmt.Errorf("base path is not a directory: %s", cleanBase)
+	}
+
+	cleanSub := filepath.Clean(subRel)
+	if cleanSub == "." || cleanSub == "" {
+		return nil
+	}
+
+	cur := cleanBase
+	for _, part := range strings.Split(cleanSub, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		cinfo, cerr := os.Lstat(cur)
+		if os.IsNotExist(cerr) {
+			if mkErr := os.Mkdir(cur, perm); mkErr != nil {
+				return mkErr
+			}
+			continue
+		}
+		if cerr != nil {
+			return cerr
+		}
+		if cinfo.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to traverse symlink directory: %s", cur)
+		}
+		if !cinfo.IsDir() {
+			return fmt.Errorf("path component is not a directory: %s", cur)
+		}
+	}
+	return nil
+}
+
+// ensureParentDir 在 rootDir 为基准下确保 targetParent 目录存在且子组件不含符号链接；
+// 若 targetParent 不在 rootDir 内部（如直接传入外部绝对路径），则以 targetParent 自身为基准检查。
+func ensureParentDir(rootDir, targetParent string, perm fs.FileMode) error {
+	cleanRoot := filepath.Clean(rootDir)
+	cleanParent := filepath.Clean(targetParent)
+	if rel, err := filepath.Rel(cleanRoot, cleanParent); err == nil &&
+		rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return ensureDirNoSymlink(cleanRoot, rel, perm)
+	}
+	return ensureDirNoSymlink(cleanParent, ".", perm)
+}
+
 func main() {
 	initColors()
 
@@ -131,8 +232,10 @@ func main() {
 
 	// 备份目录位于目标根目录下：默认 dest_root=/ 时即 /var/backups/cfgmerge，
 	// 沙盒演练（自定义 dest_root）时备份留在沙盒内，避免非 root 写不进 /var/backups；
-	// 纳秒精度避免同一秒内的两次运行把真正的原始备份覆盖掉
-	backupRoot := filepath.Join(destRoot, "var/backups/cfgmerge", time.Now().Format("20060102_150405.000000000"))
+	// 纳秒精度 + 随机后缀避免同一时刻或时钟跳变导致备份覆盖
+	backupRoot := makeBackupRoot(destRoot)
+	session := &mergeSession{}
+	defer session.cleanup()
 
 	var relPaths []string
 	err = filepath.WalkDir(stagedDir, func(path string, d fs.DirEntry, err error) error {
@@ -167,6 +270,9 @@ func main() {
 		if err != nil {
 			return err
 		}
+		if err := validateRelPath(rel); err != nil {
+			return err
+		}
 		relPaths = append(relPaths, rel)
 		return nil
 	})
@@ -187,13 +293,14 @@ func main() {
 	for _, rel := range relPaths {
 		srcFile := filepath.Join(stagedDir, rel)
 		dstFile := filepath.Join(destRoot, rel)
-		isBinary := !isPlainTextFile(srcFile) || !isPlainTextFile(dstFile)
 
 		dstLstat, err := os.Lstat(dstFile)
 
+		isBinary := !isPlainTextFile(srcFile) || !isPlainTextFile(dstFile)
+
 		if os.IsNotExist(err) {
 			changed++
-			pager := newLinePager(!dryRun)
+			pager := newLinePager(!dryRun, session)
 			pager.Println("==================================================================")
 			pager.Println(fmt.Sprintf("%s[NEW FILE]%s %s", colorGreen, colorReset, dstFile))
 			pager.Println("------------------------------------------------------------------")
@@ -207,10 +314,10 @@ func main() {
 			}
 
 			for {
-				ans := promptAction("Action: [i]nstall new file  [s]kip  [q]uit > ")
+				ans := promptAction("Action: [i]nstall new file  [s]kip  [q]uit > ", session)
 				switch strings.ToLower(ans) {
 				case "i":
-					if err := installFile(srcFile, dstFile, backupRoot); err != nil {
+					if err := installFile(srcFile, dstFile, destRoot, backupRoot); err != nil {
 						fmt.Fprintf(os.Stderr, "  -> Install failed: %v\n", err)
 					}
 					goto nextFile
@@ -218,7 +325,7 @@ func main() {
 					fmt.Println("  -> Skipped")
 					goto nextFile
 				case "q":
-					cleanupPendingMerge()
+					session.cleanup()
 					fmt.Println("Aborted.")
 					return
 				default:
@@ -248,10 +355,10 @@ func main() {
 			}
 
 			for {
-				ans := promptAction("Action: [i]nstall overwrite  [h]ash again  [s]kip  [q]uit > ")
+				ans := promptAction("Action: [i]nstall overwrite  [h]ash again  [s]kip  [q]uit > ", session)
 				switch strings.ToLower(ans) {
 				case "i":
-					if err := installFile(srcFile, dstFile, backupRoot); err != nil {
+					if err := installFile(srcFile, dstFile, destRoot, backupRoot); err != nil {
 						fmt.Fprintf(os.Stderr, "  -> Update failed: %v\n", err)
 					}
 					goto nextFile
@@ -261,7 +368,7 @@ func main() {
 					fmt.Println("  -> Skipped")
 					goto nextFile
 				case "q":
-					cleanupPendingMerge()
+					session.cleanup()
 					fmt.Println("Aborted.")
 					return
 				default:
@@ -271,7 +378,7 @@ func main() {
 		}
 
 		{
-			pager := newLinePager(!dryRun)
+			pager := newLinePager(!dryRun, session)
 			pager.Println("==================================================================")
 			pager.Println(fmt.Sprintf("%s[DIFF DETECTED]%s %s", colorYellow, colorReset, dstFile))
 			pager.Println("------------------------------------------------------------------")
@@ -286,42 +393,42 @@ func main() {
 		}
 
 		for {
-			ans := promptAction("Action: [i]nstall overwrite  [m]erge (sdiff)  [d]iff again  [s]kip  [q]uit > ")
+			ans := promptAction("Action: [i]nstall overwrite  [m]erge (sdiff)  [d]iff again  [s]kip  [q]uit > ", session)
 			switch strings.ToLower(ans) {
 			case "i":
-				if err := installFile(srcFile, dstFile, backupRoot); err != nil {
+				if err := installFile(srcFile, dstFile, destRoot, backupRoot); err != nil {
 					fmt.Fprintf(os.Stderr, "  -> Update failed: %v\n", err)
 				}
 				goto nextFile
 			case "m":
-				mergedTmp, ok := runSdiffMerge(dstFile, srcFile)
+				mergedTmp, ok := runSdiffMerge(dstFile, srcFile, session)
 				if ok {
 					fmt.Println("--- Merged Result Preview ---")
-					showColorDiff(dstFile, mergedTmp, !dryRun)
-					confirm := strings.ToLower(promptAction("Install merged file? [y/n] > "))
+					showColorDiff(dstFile, mergedTmp, !dryRun, session)
+					confirm := strings.ToLower(promptAction("Install merged file? [y/n] > ", session))
 					if confirm == "y" {
 						// mergedTmp 全程保持 0600：安装权限由 installFile 经 copyRegularFile 设置，
 						// 临时文件自身权限不影响结果，失败滞留 /tmp 时也不会被其他用户读取
-						if err := installFile(mergedTmp, dstFile, backupRoot); err != nil {
+						if err := installFile(mergedTmp, dstFile, destRoot, backupRoot); err != nil {
 							fmt.Fprintf(os.Stderr, "  -> Install failed: %v\n", err)
 							fmt.Printf("  -> Merged file kept for retry (mode 0600): %s\n", mergedTmp)
-							pendingMergeTmp = "" // 文件按提示保留供重试，解除登记避免中止时误删
+							session.detach() // 文件按提示保留供重试，解除登记避免中止时误删
 							goto nextFile
 						}
-						cleanupPendingMerge()
+						session.cleanup()
 						goto nextFile
 					}
 				}
 				if mergedTmp != "" {
-					cleanupPendingMerge()
+					session.cleanup()
 				}
 			case "d":
-				showColorDiff(dstFile, srcFile, !dryRun)
+				showColorDiff(dstFile, srcFile, !dryRun, session)
 			case "s", "":
 				fmt.Println("  -> Skipped")
 				goto nextFile
 			case "q":
-				cleanupPendingMerge()
+				session.cleanup()
 				fmt.Println("Aborted.")
 				return
 			default:
@@ -463,7 +570,7 @@ func lineRows(s string, width int) int {
 // waitForSpace 将 stdin 临时设为无缓冲单字符模式：
 // 按空格翻页返回 false；按 q/Q 退出当前文件预览返回 true；
 // 不回滚、不支持上一页，确保终端状态在返回前完整恢复。
-func waitForSpace() bool {
+func waitForSpace(session *mergeSession) bool {
 	fd := os.Stdin.Fd()
 	var orig syscall.Termios
 	if _, _, errno := syscall.Syscall6(syscall.SYS_IOCTL, fd, termiosIoctlGet(), uintptr(unsafe.Pointer(&orig)), 0, 0, 0); errno != 0 {
@@ -471,7 +578,7 @@ func waitForSpace() bool {
 		for {
 			n, err := os.Stdin.Read(b[:])
 			if err != nil {
-				cleanupPendingMerge()
+				session.cleanup()
 				fmt.Println("\nInput stream closed (EOF), aborting.")
 				os.Exit(1)
 			}
@@ -500,7 +607,7 @@ func waitForSpace() bool {
 		n, err := os.Stdin.Read(buf[:])
 		if err != nil {
 			_, _, _ = syscall.Syscall6(syscall.SYS_IOCTL, fd, termiosIoctlSet(), uintptr(unsafe.Pointer(&orig)), 0, 0, 0)
-			cleanupPendingMerge()
+			session.cleanup()
 			fmt.Println("\nInput stream closed (EOF), aborting.")
 			os.Exit(1)
 		}
@@ -514,7 +621,7 @@ func waitForSpace() bool {
 			return true
 		case 0x03, 0x04: // Ctrl+C / Ctrl+D
 			_, _, _ = syscall.Syscall6(syscall.SYS_IOCTL, fd, termiosIoctlSet(), uintptr(unsafe.Pointer(&orig)), 0, 0, 0)
-			cleanupPendingMerge()
+			session.cleanup()
 			fmt.Println("\nAborted.")
 			os.Exit(1)
 		}
@@ -528,11 +635,13 @@ type linePager struct {
 	linesShown int
 	pending    string
 	hasPending bool
+	session    *mergeSession
 }
 
-func newLinePager(enable bool) *linePager {
+func newLinePager(enable bool, session *mergeSession) *linePager {
 	return &linePager{
 		enabled: enable && isCharDevice(os.Stdout) && isCharDevice(os.Stdin),
+		session: session,
 	}
 }
 
@@ -548,7 +657,7 @@ func (p *linePager) emitLine(line string) {
 	need := lineRows(line, cols)
 	if p.linesShown > 0 && p.linesShown+need > pageSize {
 		fmt.Printf("%s-- More -- (Press SPACE for next page, q to skip preview)%s", colorCyan, colorReset)
-		quitPreview := waitForSpace()
+		quitPreview := waitForSpace(p.session)
 		fmt.Print("\r\033[K")
 		p.linesShown = 0
 		if quitPreview {
@@ -584,18 +693,6 @@ func (p *linePager) Flush() {
 	p.hasPending = false
 }
 
-// pendingMergeTmp 记录尚未安装/清理的 sdiff 合并临时文件；输入流关闭（EOF）强制
-// 退出或用户中止时由 cleanupPendingMerge 删除，避免含敏感配置的合并内容滞留 /tmp
-var pendingMergeTmp string
-
-// cleanupPendingMerge 删除登记中的合并临时文件（0600）
-func cleanupPendingMerge() {
-	if pendingMergeTmp != "" {
-		_ = os.Remove(pendingMergeTmp)
-		pendingMergeTmp = ""
-	}
-}
-
 // maxInputLineLen 限制交互输入行长，防止非交互误用（stdin 接无换行大流）时内存无限增长
 const maxInputLineLen = 4096
 
@@ -624,11 +721,11 @@ func readInputLine() (string, bool) {
 
 // promptAction 打印提示并读取一行；输入流关闭（EOF）时中止整个运行，
 // 避免非交互运行时把 EOF 当作“跳过”而静默略过所有文件
-func promptAction(prompt string) string {
+func promptAction(prompt string, session *mergeSession) string {
 	fmt.Print(prompt)
 	ans, ok := readInputLine()
 	if !ok {
-		cleanupPendingMerge()
+		session.cleanup()
 		fmt.Println("\nInput stream closed (EOF), aborting.")
 		os.Exit(1)
 	}
@@ -669,18 +766,8 @@ func isPlainTextFile(path string) bool {
 		return false
 	}
 
-	// 常见纯文本 / XML / 配置后缀：只要不含 NUL 且没有过多异常控制字节，就按文本处理
-	ext := strings.ToLower(filepath.Ext(path))
-	switch ext {
-	case ".xml", ".svg", ".html", ".htm", ".xhtml", ".plist",
-		".json", ".jsonl", ".yaml", ".yml", ".toml",
-		".ini", ".conf", ".cfg", ".properties", ".env",
-		".txt", ".md", ".rst", ".csv", ".tsv", ".log",
-		".sh", ".bash", ".zsh", ".fish", ".ps1", ".bat", ".cmd":
-		return !hasAbnormalControlChars(sample)
-	}
-
-	// 其他文件：检查 UTF-8 有效性（截断末尾不完整的 UTF-8 字符）
+	// 检查 UTF-8 有效性（截断末尾不完整的 UTF-8 字符），
+	// 即便带常见配置/脚本后缀也不放行无效字节流，防止二进制数据破坏 diff/sdiff 合并
 	checkSlice := sample
 	if len(checkSlice) > 0 && !utf8.FullRune(checkSlice) {
 		for i := 1; i < utf8.UTFMax && i <= len(checkSlice); i++ {
@@ -836,7 +923,7 @@ func printHashInfo(label, path string) {
 }
 
 func printPreview(path string, enablePager bool) {
-	pager := newLinePager(enablePager)
+	pager := newLinePager(enablePager, nil)
 	printPreviewWithPager(path, pager)
 	pager.Flush()
 }
@@ -962,8 +1049,8 @@ func isSameContent(src, dst string, dstLstat fs.FileInfo) bool {
 	}
 }
 
-func showColorDiff(oldFile, newFile string, enablePager bool) {
-	pager := newLinePager(enablePager)
+func showColorDiff(oldFile, newFile string, enablePager bool, session *mergeSession) {
+	pager := newLinePager(enablePager, session)
 	showColorDiffWithPager(oldFile, newFile, pager)
 	pager.Flush()
 }
@@ -1024,7 +1111,7 @@ func showColorDiffWithPager(oldFile, newFile string, pager *linePager) {
 	}
 }
 
-func runSdiffMerge(oldFile, newFile string) (string, bool) {
+func runSdiffMerge(oldFile, newFile string, session *mergeSession) (string, bool) {
 	tmpFile, err := os.CreateTemp("", "cfgmerge.merge.*")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "  -> Error creating merge temp file: %v\n", err)
@@ -1032,7 +1119,9 @@ func runSdiffMerge(oldFile, newFile string) (string, bool) {
 	}
 	tmpPath := tmpFile.Name()
 	tmpFile.Close()
-	pendingMergeTmp = tmpPath
+	if session != nil {
+		session.set(tmpPath)
+	}
 
 	fmt.Println("Hint: sdiff side-by-side merge (l=keep left server file, r=use right staged file, eb=edit both)")
 	cmd := exec.Command(sdiffBin, "-o", tmpPath, "--", oldFile, newFile)
@@ -1043,18 +1132,22 @@ func runSdiffMerge(oldFile, newFile string) (string, bool) {
 	if err := cmd.Run(); err != nil {
 		if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 1 {
 			fmt.Fprintf(os.Stderr, "  -> sdiff merge failed: %v\n", err)
-			cleanupPendingMerge()
+			if session != nil {
+				session.cleanup()
+			} else {
+				_ = os.Remove(tmpPath)
+			}
 			return "", false
 		}
 	}
 
-	// 临时文件全程保持 CreateTemp 的 0600；安装权限由 installFile 按目标原权限
+	// 临时文件全程保持 CreateTemp 的 0600：安装权限由 installFile 按目标原权限
 	// 经 copyRegularFile 设置，与临时文件自身权限无关
 	return tmpPath, true
 }
 
-func installFile(src, dst, backupRoot string) error {
-	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+func installFile(src, dst, destRoot, backupRoot string) error {
+	if err := ensureParentDir(destRoot, filepath.Dir(dst), 0755); err != nil {
 		return err
 	}
 
@@ -1073,7 +1166,7 @@ func installFile(src, dst, backupRoot string) error {
 	if exists {
 		bakPath := filepath.Join(backupRoot, dst)
 		// 备份树 0700：备份内容可能含敏感文件，其他用户不应能遍历枚举备份了哪些文件
-		if err := os.MkdirAll(filepath.Dir(bakPath), 0700); err != nil {
+		if err := ensureParentDir(backupRoot, filepath.Dir(bakPath), 0700); err != nil {
 			return err
 		}
 		// MkdirAll 对已存在目录静默成功：时间戳碰撞（时钟回拨等）会让两次运行
