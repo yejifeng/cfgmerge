@@ -1094,22 +1094,6 @@ func getTerminalSize() (rows int, cols int) {
 	return rows, cols
 }
 
-// termiosIoctlGet 返回读取 termios 的平台 ioctl 编号（Linux 使用 TCGETS，BSD/macOS 使用 TIOCGETA）。
-func termiosIoctlGet() uintptr {
-	if runtime.GOOS == "linux" {
-		return 0x5401
-	}
-	return syscall.TIOCGETA
-}
-
-// termiosIoctlSet 返回写入 termios 的平台 ioctl 编号（Linux 使用 TCSETS，BSD/macOS 使用 TIOCSETA）。
-func termiosIoctlSet() uintptr {
-	if runtime.GOOS == "linux" {
-		return 0x5402
-	}
-	return syscall.TIOCSETA
-}
-
 // isWideRune 判断 Unicode 码点在终端中是否通常占用双列宽度（如 CJK、全角符号）。
 func isWideRune(r rune) bool {
 	if r < 0x1100 {
@@ -1205,8 +1189,9 @@ func waitForSpace(session *termSession) bool {
 		raw.Lflag &^= syscall.ECHO | syscall.ICANON
 		raw.Cc[syscall.VMIN] = 1
 		raw.Cc[syscall.VTIME] = 0
-		restoreTermios(fd, &raw)
+		// 先登记 orig 再切 raw：信号落在两步之间时 abort 路径仍能恢复终端。
 		session.enableRawInput(fd, orig)
+		restoreTermios(fd, &raw)
 		defer session.disableRawInput()
 	}
 
@@ -1839,7 +1824,11 @@ func runSdiffMerge(oldFile, newFile string, session *termSession) (string, bool)
 		return "", false
 	}
 	tmpPath := tmpFile.Name()
-	tmpFile.Close()
+	if err := tmpFile.Close(); err != nil {
+		fmt.Fprintf(os.Stderr, "  -> Error closing merge temp file: %v\n", err)
+		_ = os.Remove(tmpPath)
+		return "", false
+	}
 	session.setPendingTmp(tmpPath)
 
 	fmt.Println("Hint: sdiff side-by-side merge (l=keep left server file, r=use right staged file, eb=edit both)")
@@ -2062,8 +2051,18 @@ func copyEntry(src, dst string, info fs.FileInfo) error {
 		if err := os.Symlink(target, dst); err != nil {
 			return err
 		}
-		if err := snapshotSymlinkTarget(src, dst+".content"); err != nil {
-			fmt.Fprintf(os.Stderr, "  -> Warning: symlink target snapshot failed: %v\n", err)
+		// 确定性快照名优先；若已被真实文件 x.content 的备份占用，则回退随机后缀避免冲突。
+		snapPath := dst + ".content"
+		snapErr := snapshotSymlinkTarget(src, snapPath)
+		if errors.Is(snapErr, fs.ErrExist) {
+			var b [4]byte
+			if _, rerr := rand.Read(b[:]); rerr == nil {
+				snapPath = dst + ".content." + hex.EncodeToString(b[:])
+				snapErr = snapshotSymlinkTarget(src, snapPath)
+			}
+		}
+		if snapErr != nil {
+			fmt.Fprintf(os.Stderr, "  -> Warning: symlink target snapshot failed: %v\n", snapErr)
 		}
 		return nil
 	}
