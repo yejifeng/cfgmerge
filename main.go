@@ -271,7 +271,6 @@ func main() {
 		}
 
 		{
-			fmt.Print("\033[1A\r\033[K") // 刚打印的顶部“===...”由下方 pager 统一纳入第一屏计数
 			pager := newLinePager(!dryRun)
 			pager.Println("==================================================================")
 			pager.Println(fmt.Sprintf("%s[DIFF DETECTED]%s %s", colorYellow, colorReset, dstFile))
@@ -461,9 +460,10 @@ func lineRows(s string, width int) int {
 	return (col + width - 1) / width
 }
 
-// waitForSpace 将 stdin 临时设为无缓冲单字符模式，仅当按下空格键时返回；
+// waitForSpace 将 stdin 临时设为无缓冲单字符模式：
+// 按空格翻页返回 false；按 q/Q 退出当前文件预览返回 true；
 // 不回滚、不支持上一页，确保终端状态在返回前完整恢复。
-func waitForSpace() {
+func waitForSpace() bool {
 	fd := os.Stdin.Fd()
 	var orig syscall.Termios
 	if _, _, errno := syscall.Syscall6(syscall.SYS_IOCTL, fd, termiosIoctlGet(), uintptr(unsafe.Pointer(&orig)), 0, 0, 0); errno != 0 {
@@ -475,8 +475,13 @@ func waitForSpace() {
 				fmt.Println("\nInput stream closed (EOF), aborting.")
 				os.Exit(1)
 			}
-			if n > 0 && b[0] == ' ' {
-				return
+			if n > 0 {
+				switch b[0] {
+				case ' ':
+					return false
+				case 'q', 'Q':
+					return true
+				}
 			}
 		}
 	}
@@ -504,7 +509,9 @@ func waitForSpace() {
 		}
 		switch buf[0] {
 		case ' ':
-			return
+			return false
+		case 'q', 'Q':
+			return true
 		case 0x03, 0x04: // Ctrl+C / Ctrl+D
 			_, _, _ = syscall.Syscall6(syscall.SYS_IOCTL, fd, termiosIoctlSet(), uintptr(unsafe.Pointer(&orig)), 0, 0, 0)
 			cleanupPendingMerge()
@@ -517,6 +524,7 @@ func waitForSpace() {
 // linePager 自适应终端宽度与高度，按折行累计占用行数，满一屏且仍有后续行时等待空格翻页
 type linePager struct {
 	enabled    bool
+	skipped    bool
 	linesShown int
 	pending    string
 	hasPending bool
@@ -529,23 +537,33 @@ func newLinePager(enable bool) *linePager {
 }
 
 func (p *linePager) emitLine(line string) {
+	if p.skipped {
+		return
+	}
 	rows, cols := getTerminalSize()
-	pageSize := rows - 2
+	pageSize := rows - 1
 	if pageSize < 5 {
 		pageSize = 5
 	}
 	need := lineRows(line, cols)
 	if p.linesShown > 0 && p.linesShown+need > pageSize {
-		fmt.Printf("%s-- More -- (Press SPACE for next page)%s", colorCyan, colorReset)
-		waitForSpace()
+		fmt.Printf("%s-- More -- (Press SPACE for next page, q to skip preview)%s", colorCyan, colorReset)
+		quitPreview := waitForSpace()
 		fmt.Print("\r\033[K")
 		p.linesShown = 0
+		if quitPreview {
+			p.skipped = true
+			return
+		}
 	}
 	fmt.Println(line)
 	p.linesShown += need
 }
 
 func (p *linePager) Println(line string) {
+	if p.skipped {
+		return
+	}
 	if !p.enabled {
 		fmt.Println(line)
 		return
@@ -558,7 +576,8 @@ func (p *linePager) Println(line string) {
 }
 
 func (p *linePager) Flush() {
-	if !p.enabled || !p.hasPending {
+	if !p.enabled || p.skipped || !p.hasPending {
+		p.hasPending = false
 		return
 	}
 	p.emitLine(p.pending)
@@ -866,6 +885,9 @@ func printPreviewWithPager(path string, pager *linePager) {
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
+		if pager.skipped {
+			break
+		}
 		pager.Println(sanitizeText(scanner.Text()))
 	}
 	if err := scanner.Err(); err != nil {
@@ -964,6 +986,9 @@ func showColorDiffWithPager(oldFile, newFile string, pager *linePager) {
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
+		if pager.skipped {
+			break
+		}
 		line := sanitizeText(scanner.Text())
 		switch {
 		case strings.HasPrefix(line, "---"), strings.HasPrefix(line, "+++"):

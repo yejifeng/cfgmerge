@@ -1530,3 +1530,50 @@ func TestInstallFileSymlinkTargetSanitized(t *testing.T) {
 		t.Errorf("installed symlink target mismatch: got %q, want %q", got, evilTarget)
 	}
 }
+
+func TestWaitForSpaceKeys(t *testing.T) {
+	runCase := func(input string, wantQuit bool) {
+		t.Helper()
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		orig := os.Stdin
+		os.Stdin = r
+		t.Cleanup(func() {
+			os.Stdin = orig
+			_ = r.Close()
+		})
+
+		if _, err := w.Write([]byte(input)); err != nil {
+			t.Fatal(err)
+		}
+		_ = w.Close()
+
+		gotQuit := waitForSpace()
+		if gotQuit != wantQuit {
+			t.Errorf("waitForSpace(%q) = %v, want %v", input, gotQuit, wantQuit)
+		}
+	}
+
+	// 忽略无关按键，遇到空格返回 false（继续翻页）
+	runCase("x\r\n ", false)
+	// 遇到 q / Q 返回 true（退出当前文件预览）
+	runCase("a\nq", true)
+	runCase("Q", true)
+}
+
+func TestLinePagerSkipStopsFurtherLines(t *testing.T) {
+	p := &linePager{
+		enabled: true,
+		skipped: true,
+	}
+	out := captureStdout(t, func() {
+		p.Println("should-not-print-1")
+		p.Println("should-not-print-2")
+		p.Flush()
+	})
+	if out != "" {
+		t.Errorf("expected skipped pager to emit nothing, got %q", out)
+	}
+}
