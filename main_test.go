@@ -1360,3 +1360,66 @@ func TestRunSdiffMergePreservesPermissions(t *testing.T) {
 		t.Errorf("expected merged temp file mode 0640, got %04o", info.Mode().Perm())
 	}
 }
+
+func TestShowColorDiffErrorPathSanitizesOutput(t *testing.T) {
+	fakeBin := t.TempDir()
+	script := filepath.Join(fakeBin, "diff")
+	// stderr 输出含 U+009B（C1/CSI）的行并以退出码 2 结束，触发 showColorDiff 错误路径
+	scriptContent := "#!/bin/sh\nprintf '\\302\\233[2Jpoisoned\\n' >&2\nexit 2\n"
+	if err := os.WriteFile(script, []byte(scriptContent), 0755); err != nil {
+		t.Fatal(err)
+	}
+	oldBin := diffBin
+	diffBin = script
+	t.Cleanup(func() { diffBin = oldBin })
+
+	out := captureStdout(t, func() {
+		showColorDiff("/nonexistent/old.conf", "/nonexistent/new.conf")
+	})
+	if strings.ContainsRune(out, '\u009b') {
+		t.Errorf("diff error output contains raw C1 control character, got: %q", out)
+	}
+	if !strings.Contains(out, `\x9B[2Jpoisoned`) {
+		t.Errorf("expected diff error output sanitized, got: %q", out)
+	}
+}
+
+func TestInstallFileSymlinkTargetSanitized(t *testing.T) {
+	tmpDir := t.TempDir()
+	stagedDir := filepath.Join(tmpDir, "staged")
+	if err := os.MkdirAll(stagedDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	evilTarget := "\u009b[2Jevil-target"
+	stagedLink := filepath.Join(stagedDir, "link")
+	if err := os.Symlink(evilTarget, stagedLink); err != nil {
+		t.Fatal(err)
+	}
+	dstLink := filepath.Join(tmpDir, "dest", "link")
+
+	var out string
+	if err := func() error {
+		var installErr error
+		out = captureStdout(t, func() {
+			installErr = installFile(stagedLink, dstLink, filepath.Join(tmpDir, "backups"))
+		})
+		return installErr
+	}(); err != nil {
+		t.Fatalf("installFile failed: %v", err)
+	}
+
+	if strings.ContainsRune(out, '\u009b') {
+		t.Errorf("install output contains raw C1 control character, got: %q", out)
+	}
+	if !strings.Contains(out, `-> \x9B[2Jevil-target`) {
+		t.Errorf("expected symlink target sanitized in output, got: %q", out)
+	}
+	// 净化只影响显示：dst 上创建的链接目标必须是原样字节
+	got, err := os.Readlink(dstLink)
+	if err != nil {
+		t.Fatalf("expected installed symlink to exist: %v", err)
+	}
+	if got != evilTarget {
+		t.Errorf("installed symlink target mismatch: got %q, want %q", got, evilTarget)
+	}
+}

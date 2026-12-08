@@ -597,8 +597,11 @@ func isSameContent(src, dst string, dstLstat fs.FileInfo) bool {
 		if srcLstat.Mode()&os.ModeSymlink == 0 || dstLstat.Mode()&os.ModeSymlink == 0 {
 			return false
 		}
-		t1, _ := os.Readlink(src)
-		t2, _ := os.Readlink(dst)
+		t1, err1 := os.Readlink(src)
+		t2, err2 := os.Readlink(dst)
+		if err1 != nil || err2 != nil {
+			return false
+		}
 		return t1 == t2
 	}
 
@@ -660,7 +663,7 @@ func showColorDiff(oldFile, newFile string) {
 		if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 1 {
 			fmt.Fprintf(os.Stderr, "Error running diff (%s vs %s): %v\n", oldFile, newFile, err)
 			if len(out) > 0 {
-				fmt.Println(string(out))
+				fmt.Println(sanitizeText(string(out)))
 			}
 			return
 		}
@@ -768,7 +771,7 @@ func installFile(src, dst, backupRoot string) error {
 		if err := os.Symlink(target, dst); err != nil {
 			return err
 		}
-		fmt.Printf("  -> Installed symlink: %s -> %s\n", dst, target)
+		fmt.Printf("  -> Installed symlink: %s -> %s\n", dst, sanitizeText(target))
 		return nil
 	}
 
