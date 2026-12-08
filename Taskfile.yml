@@ -92,4 +92,5 @@ tasks:
   clean:
     desc: "Clean build output directory"
     cmds:
+      - go clean -testcache
       - rm -rf {{.DIST_DIR}}
