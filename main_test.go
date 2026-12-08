@@ -80,6 +80,28 @@ func TestRunSdiffMergeMissingSdiffBinary(t *testing.T) {
 	}
 }
 
+func TestRunSdiffMergeEmptyResultIsInstallable(t *testing.T) {
+	fakeBin := t.TempDir()
+	script := filepath.Join(fakeBin, "sdiff")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin)
+
+	mergedTmp, ok := runSdiffMerge("/nonexistent/old.conf", "/nonexistent/new.conf")
+	if !ok {
+		t.Fatalf("expected empty merge result to be treated as success (installable)")
+	}
+	info, err := os.Stat(mergedTmp)
+	if err != nil {
+		t.Fatalf("expected merged temp file to exist: %v", err)
+	}
+	if info.Size() != 0 {
+		t.Errorf("expected empty merged file, got %d bytes", info.Size())
+	}
+	os.Remove(mergedTmp)
+}
+
 func TestIsPlainTextFile(t *testing.T) {
 	tmpDir := t.TempDir()
 
