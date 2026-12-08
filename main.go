@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"flag"
@@ -63,6 +64,12 @@ func resolveToolBin(absolute, name string) string {
 		return absolute
 	}
 	if p, err := exec.LookPath(name); err == nil {
+		// PATH 回退本身是兼容性妥协，仍需防范 PATH 劫持：组/其他人可写的
+		// 二进制意味着同目录低权用户可替换内容，告警后拒绝使用
+		if st, serr := os.Stat(p); serr == nil && st.Mode().Perm()&0o022 != 0 {
+			fmt.Fprintf(os.Stderr, "Warning: refusing %s from PATH (%s): group/world-writable binary, possible PATH hijack\n", name, p)
+			return absolute
+		}
 		return p
 	}
 	return absolute
@@ -203,6 +210,7 @@ func main() {
 					fmt.Println("  -> Skipped")
 					goto nextFile
 				case "q":
+					cleanupPendingMerge()
 					fmt.Println("Aborted.")
 					return
 				default:
@@ -245,6 +253,7 @@ func main() {
 					fmt.Println("  -> Skipped")
 					goto nextFile
 				case "q":
+					cleanupPendingMerge()
 					fmt.Println("Aborted.")
 					return
 				default:
@@ -283,14 +292,15 @@ func main() {
 						if err := installFile(mergedTmp, dstFile, backupRoot); err != nil {
 							fmt.Fprintf(os.Stderr, "  -> Install failed: %v\n", err)
 							fmt.Printf("  -> Merged file kept for retry (mode 0600): %s\n", mergedTmp)
+							pendingMergeTmp = "" // 文件按提示保留供重试，解除登记避免中止时误删
 							goto nextFile
 						}
-						_ = os.Remove(mergedTmp)
+						cleanupPendingMerge()
 						goto nextFile
 					}
 				}
 				if mergedTmp != "" {
-					_ = os.Remove(mergedTmp)
+					cleanupPendingMerge()
 				}
 			case "d":
 				showColorDiff(dstFile, srcFile)
@@ -298,6 +308,7 @@ func main() {
 				fmt.Println("  -> Skipped")
 				goto nextFile
 			case "q":
+				cleanupPendingMerge()
 				fmt.Println("Aborted.")
 				return
 			default:
@@ -314,6 +325,18 @@ func main() {
 		fmt.Printf("Check complete: scanned %d file(s), all match destination.\n", total)
 	} else {
 		fmt.Printf("Done: scanned %d file(s), found %d change(s).\n", total, changed)
+	}
+}
+
+// pendingMergeTmp 记录尚未安装/清理的 sdiff 合并临时文件；输入流关闭（EOF）强制
+// 退出或用户中止时由 cleanupPendingMerge 删除，避免含敏感配置的合并内容滞留 /tmp
+var pendingMergeTmp string
+
+// cleanupPendingMerge 删除登记中的合并临时文件（0600）
+func cleanupPendingMerge() {
+	if pendingMergeTmp != "" {
+		_ = os.Remove(pendingMergeTmp)
+		pendingMergeTmp = ""
 	}
 }
 
@@ -349,6 +372,7 @@ func promptAction(prompt string) string {
 	fmt.Print(prompt)
 	ans, ok := readInputLine()
 	if !ok {
+		cleanupPendingMerge()
 		fmt.Println("\nInput stream closed (EOF), aborting.")
 		os.Exit(1)
 	}
@@ -734,6 +758,7 @@ func runSdiffMerge(oldFile, newFile string) (string, bool) {
 	}
 	tmpPath := tmpFile.Name()
 	tmpFile.Close()
+	pendingMergeTmp = tmpPath
 
 	fmt.Println("Hint: sdiff side-by-side merge (l=keep left server file, r=use right staged file, eb=edit both)")
 	cmd := exec.Command(sdiffBin, "-o", tmpPath, "--", oldFile, newFile)
@@ -744,7 +769,7 @@ func runSdiffMerge(oldFile, newFile string) (string, bool) {
 	if err := cmd.Run(); err != nil {
 		if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 1 {
 			fmt.Fprintf(os.Stderr, "  -> sdiff merge failed: %v\n", err)
-			_ = os.Remove(tmpPath)
+			cleanupPendingMerge()
 			return "", false
 		}
 	}
@@ -807,15 +832,9 @@ func installFile(src, dst, backupRoot string) error {
 		if exists {
 			// 经临时链接 rename 原子替换：Symlink/Rename 任一失败 dst 仍保持原状，
 			// 不会像“先 Remove 再 Symlink”那样把目标位置留在缺失状态
-			tmpLink, terr := os.CreateTemp(filepath.Dir(dst), ".cfgmerge.link.*")
+			tmpLinkPath, terr := createTempSymlink(filepath.Dir(dst), target)
 			if terr != nil {
 				return terr
-			}
-			tmpLinkPath := tmpLink.Name()
-			_ = tmpLink.Close()
-			_ = os.Remove(tmpLinkPath) // 只需唯一名字，Symlink 不能指向已存在路径
-			if err := os.Symlink(target, tmpLinkPath); err != nil {
-				return fmt.Errorf("create staged symlink: %w", err)
 			}
 			if err := os.Rename(tmpLinkPath, dst); err != nil {
 				_ = os.Remove(tmpLinkPath)
@@ -861,6 +880,28 @@ func installFile(src, dst, backupRoot string) error {
 		fmt.Printf("  -> Installed new file: %s\n", dst)
 	}
 	return nil
+}
+
+// createTempSymlink 直接以 crypto/rand 随机名创建临时符号链接。先 CreateTemp 占位
+// 再 Remove 同名路径会在两者之间留下窗口：dst 位于可写目录时攻击者可抢先建立同名
+// 符号链接，随后的 Rename 会把攻击者的链接安装上去。Symlink 对已存在路径失败
+// （O_EXCL 语义），从根上消除该窗口。
+func createTempSymlink(dir, target string) (string, error) {
+	for i := 0; i < 10; i++ {
+		var b [8]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			return "", err
+		}
+		p := filepath.Join(dir, ".cfgmerge.link."+hex.EncodeToString(b[:]))
+		if err := os.Symlink(target, p); err != nil {
+			if os.IsExist(err) {
+				continue
+			}
+			return "", err
+		}
+		return p, nil
+	}
+	return "", fmt.Errorf("cannot create temp symlink in %s after 10 attempts", dir)
 }
 
 func copyEntry(src, dst string, info fs.FileInfo) error {
