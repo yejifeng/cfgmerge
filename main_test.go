@@ -77,7 +77,9 @@ func buildTestBinary(t *testing.T) string {
 }
 
 func TestShowColorDiffMissingDiffBinary(t *testing.T) {
-	t.Setenv("PATH", t.TempDir())
+	oldBin := diffBin
+	diffBin = "/nonexistent/diff"
+	t.Cleanup(func() { diffBin = oldBin })
 
 	errOut := captureStderr(t, func() {
 		showColorDiff("/nonexistent/old.conf", "/nonexistent/new.conf")
@@ -88,14 +90,16 @@ func TestShowColorDiffMissingDiffBinary(t *testing.T) {
 }
 
 func TestRunSdiffMergeMissingSdiffBinary(t *testing.T) {
-	t.Setenv("PATH", t.TempDir())
+	oldBin := sdiffBin
+	sdiffBin = "/nonexistent/sdiff"
+	t.Cleanup(func() { sdiffBin = oldBin })
 
 	mergedTmp, ok := runSdiffMerge("/nonexistent/old.conf", "/nonexistent/new.conf")
 	if ok {
 		t.Errorf("expected merge to fail when sdiff is unavailable")
 	}
 	if mergedTmp != "" {
-		os.Remove(mergedTmp)
+		_ = os.Remove(mergedTmp)
 		t.Errorf("expected no temp path on failure, got %s", mergedTmp)
 	}
 }
@@ -106,7 +110,9 @@ func TestRunSdiffMergeEmptyResultIsInstallable(t *testing.T) {
 	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", fakeBin)
+	oldBin := sdiffBin
+	sdiffBin = script
+	t.Cleanup(func() { sdiffBin = oldBin })
 
 	mergedTmp, ok := runSdiffMerge("/nonexistent/old.conf", "/nonexistent/new.conf")
 	if !ok {
@@ -119,7 +125,7 @@ func TestRunSdiffMergeEmptyResultIsInstallable(t *testing.T) {
 	if info.Size() != 0 {
 		t.Errorf("expected empty merged file, got %d bytes", info.Size())
 	}
-	os.Remove(mergedTmp)
+	_ = os.Remove(mergedTmp)
 }
 
 func TestIsPlainTextFile(t *testing.T) {
@@ -881,7 +887,9 @@ func TestRunSdiffMergeTroubleExitCode(t *testing.T) {
 	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 2\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", fakeBin)
+	oldBin := sdiffBin
+	sdiffBin = script
+	t.Cleanup(func() { sdiffBin = oldBin })
 
 	var mergedTmp string
 	var ok bool
@@ -895,7 +903,7 @@ func TestRunSdiffMergeTroubleExitCode(t *testing.T) {
 		t.Errorf("expected sdiff failure message, got: %q", errOut)
 	}
 	if mergedTmp != "" {
-		os.Remove(mergedTmp)
+		_ = os.Remove(mergedTmp)
 		t.Errorf("expected no temp path on failure, got %s", mergedTmp)
 	}
 }
@@ -1171,5 +1179,184 @@ func TestBinaryEdgeCases(t *testing.T) {
 	}
 	if isPlainTextFile(largeBin) {
 		t.Errorf("expected large binary file with NUL byte to be non-plain-text")
+	}
+}
+
+func TestIsSameContentStreamingCompare(t *testing.T) {
+	tmpDir := t.TempDir()
+	base := bytes.Repeat([]byte("0123456789abcdef\n"), 9000) // 153000 bytes, spans 3 chunks
+	if len(base) <= 2*64*1024 {
+		t.Fatalf("test data must exceed two comparison chunks, got %d", len(base))
+	}
+
+	write := func(name string, data []byte) string {
+		path := filepath.Join(tmpDir, name)
+		if err := os.WriteFile(path, data, 0644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	fileA := write("a.conf", base)
+	fileSame := write("same.conf", base)
+
+	secondChunk := append([]byte(nil), base...)
+	secondChunk[70000] = 'X' // within second 64KB chunk
+	fileSecond := write("second.conf", secondChunk)
+
+	lastChunk := append([]byte(nil), base...)
+	lastChunk[len(lastChunk)-1] = 'X' // within final partial chunk
+	fileLast := write("last.conf", lastChunk)
+
+	infoSame, err := os.Lstat(fileSame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !isSameContent(fileA, fileSame, infoSame) {
+		t.Errorf("expected identical large files to be equal")
+	}
+
+	infoSecond, err := os.Lstat(fileSecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if isSameContent(fileA, fileSecond, infoSecond) {
+		t.Errorf("expected a difference inside the second chunk to be detected")
+	}
+
+	infoLast, err := os.Lstat(fileLast)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if isSameContent(fileA, fileLast, infoLast) {
+		t.Errorf("expected a difference inside the final partial chunk to be detected")
+	}
+}
+
+func TestSanitizeText(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"plain\ttext\nlines", "plain\ttext\nlines"},
+		{"\x1b[2Jclear\x1b]0;title\x07", `\x1B[2Jclear\x1B]0;title\x07`},
+		{"a\x00b\x0bc", `a\x00b\x0Bc`},
+		{"a\u009bb", `a\x9Bb`},
+		{"utf8: \u4e2d\u6587 \u00e9", "utf8: \u4e2d\u6587 \u00e9"},
+	}
+	for _, c := range cases {
+		if got := sanitizeText(c.in); got != c.want {
+			t.Errorf("sanitizeText(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+func TestPrintPreviewSanitizesEscapeSequences(t *testing.T) {
+	tmpDir := t.TempDir()
+	file := filepath.Join(tmpDir, "evil.conf")
+	// C1 控制字符（U+009B=CSI）的 UTF-8 编码字节均 >= 0x20，文件仍被判定为纯文本，
+	// 内容会进入逐行输出路径——这是转义注入的真实向量（ESC 字节则会被判为二进制）
+	if err := os.WriteFile(file, []byte("\u009b[2Jhidden\u009b]52;c;AAA\u009c\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	out := captureStdout(t, func() {
+		printPreview(file, 20)
+	})
+	if strings.ContainsRune(out, '\u009b') {
+		t.Errorf("preview output contains raw C1 control character, got: %q", out)
+	}
+	if !strings.Contains(out, `\x9B[2Jhidden`) {
+		t.Errorf("expected escape sequence rendered as visible text, got: %q", out)
+	}
+}
+
+func TestReadInputLineTypeAhead(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := os.Stdin
+	os.Stdin = r
+	t.Cleanup(func() {
+		os.Stdin = orig
+		_ = r.Close()
+	})
+
+	if _, err := w.Write([]byte("m\nd\n")); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+
+	// 回归背景：bufio 整块预读会把后续行截留在 Go 进程缓冲里，
+	// 导致共享 stdin 的 sdiff 提前读到 EOF；逐字节读取不得吞掉 "d\n"
+	line, ok := readInputLine()
+	if !ok || line != "m" {
+		t.Errorf("first line = %q, %v; want %q, true", line, ok, "m")
+	}
+	line, ok = readInputLine()
+	if !ok || line != "d" {
+		t.Errorf("second line = %q, %v; want %q, true", line, ok, "d")
+	}
+	if line, ok = readInputLine(); ok {
+		t.Errorf("expected EOF after input exhausted, got %q", line)
+	}
+}
+
+func TestReadInputLineEOFWithoutNewline(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := os.Stdin
+	os.Stdin = r
+	t.Cleanup(func() {
+		os.Stdin = orig
+		_ = r.Close()
+	})
+
+	if _, err := w.Write([]byte("partial")); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+
+	line, ok := readInputLine()
+	if !ok || line != "partial" {
+		t.Errorf("line = %q, %v; want %q, true", line, ok, "partial")
+	}
+	if line, ok = readInputLine(); ok {
+		t.Errorf("expected EOF, got %q", line)
+	}
+}
+
+func TestRunSdiffMergePreservesPermissions(t *testing.T) {
+	tmpDir := t.TempDir()
+	oldFile := filepath.Join(tmpDir, "old.conf")
+	if err := os.WriteFile(oldFile, []byte("key=value\n"), 0640); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeBin := t.TempDir()
+	script := filepath.Join(fakeBin, "sdiff")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	oldBin := sdiffBin
+	sdiffBin = script
+	t.Cleanup(func() { sdiffBin = oldBin })
+
+	mergedTmp, ok := runSdiffMerge(oldFile, oldFile)
+	if !ok {
+		t.Fatalf("expected merge to succeed")
+	}
+	t.Cleanup(func() { _ = os.Remove(mergedTmp) })
+
+	info, err := os.Stat(mergedTmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 回归背景：CreateTemp 产物固定 0600，若 dst 意外消失会被原样装进系统
+	if info.Mode().Perm() != 0o640 {
+		t.Errorf("expected merged temp file mode 0640, got %04o", info.Mode().Perm())
 	}
 }

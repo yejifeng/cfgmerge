@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -47,6 +48,25 @@ func initColors() {
 }
 
 const textSampleSize = 8192
+
+// diffBin/sdiffBin 优先使用绝对路径：本工具常以 root 运行，经 PATH 查找意味着
+// PATH 中被植入同名程序即可随 root 权限执行。仅当标准位置缺失该工具时
+// （NixOS、仅 brew 安装 diffutils 的环境）才回退按 PATH 查找。
+// 测试通过覆盖变量注入假二进制。
+var (
+	diffBin  = resolveToolBin("/usr/bin/diff", "diff")
+	sdiffBin = resolveToolBin("/usr/bin/sdiff", "sdiff")
+)
+
+func resolveToolBin(absolute, name string) string {
+	if _, err := os.Stat(absolute); err == nil {
+		return absolute
+	}
+	if p, err := exec.LookPath(name); err == nil {
+		return p
+	}
+	return absolute
+}
 
 func main() {
 	initColors()
@@ -97,8 +117,9 @@ func main() {
 	}
 
 	// 备份目录位于目标根目录下：默认 dest_root=/ 时即 /var/backups/cfgmerge，
-	// 沙盒演练（自定义 dest_root）时备份留在沙盒内，避免非 root 写不进 /var/backups
-	backupRoot := filepath.Join(destRoot, "var/backups/cfgmerge", time.Now().Format("20060102_150405"))
+	// 沙盒演练（自定义 dest_root）时备份留在沙盒内，避免非 root 写不进 /var/backups；
+	// 纳秒精度避免同一秒内的两次运行把真正的原始备份覆盖掉
+	backupRoot := filepath.Join(destRoot, "var/backups/cfgmerge", time.Now().Format("20060102_150405.000000000"))
 
 	var relPaths []string
 	err = filepath.WalkDir(stagedDir, func(path string, d fs.DirEntry, err error) error {
@@ -136,7 +157,6 @@ func main() {
 		return
 	}
 
-	reader := bufio.NewReader(os.Stdin)
 	changed := 0
 
 	for _, rel := range relPaths {
@@ -160,7 +180,7 @@ func main() {
 			}
 
 			for {
-				ans := promptAction(reader, "Action: [i]nstall new file  [s]kip  [q]uit > ")
+				ans := promptAction("Action: [i]nstall new file  [s]kip  [q]uit > ")
 				switch strings.ToLower(ans) {
 				case "i":
 					if err := installFile(srcFile, dstFile, backupRoot); err != nil {
@@ -200,7 +220,7 @@ func main() {
 			}
 
 			for {
-				ans := promptAction(reader, "Action: [i]nstall overwrite  [h]ash again  [s]kip  [q]uit > ")
+				ans := promptAction("Action: [i]nstall overwrite  [h]ash again  [s]kip  [q]uit > ")
 				switch strings.ToLower(ans) {
 				case "i":
 					if err := installFile(srcFile, dstFile, backupRoot); err != nil {
@@ -232,7 +252,7 @@ func main() {
 		}
 
 		for {
-			ans := promptAction(reader, "Action: [i]nstall overwrite  [m]erge (sdiff)  [d]iff again  [s]kip  [q]uit > ")
+			ans := promptAction("Action: [i]nstall overwrite  [m]erge (sdiff)  [d]iff again  [s]kip  [q]uit > ")
 			switch strings.ToLower(ans) {
 			case "i":
 				if err := installFile(srcFile, dstFile, backupRoot); err != nil {
@@ -244,19 +264,19 @@ func main() {
 				if ok {
 					fmt.Println("--- Merged Result Preview ---")
 					showColorDiff(dstFile, mergedTmp)
-					confirm := strings.ToLower(promptAction(reader, "Install merged file? [y/n] > "))
+					confirm := strings.ToLower(promptAction("Install merged file? [y/n] > "))
 					if confirm == "y" {
 						if err := installFile(mergedTmp, dstFile, backupRoot); err != nil {
 							fmt.Fprintf(os.Stderr, "  -> Install failed: %v\n", err)
 							fmt.Printf("  -> Merged file kept for retry: %s\n", mergedTmp)
 							goto nextFile
 						}
-						os.Remove(mergedTmp)
+						_ = os.Remove(mergedTmp)
 						goto nextFile
 					}
 				}
 				if mergedTmp != "" {
-					os.Remove(mergedTmp)
+					_ = os.Remove(mergedTmp)
 				}
 			case "d":
 				showColorDiff(dstFile, srcFile)
@@ -283,19 +303,31 @@ func main() {
 	}
 }
 
-func readInput(r *bufio.Reader) (string, bool) {
-	line, err := r.ReadString('\n')
-	if err != nil && len(line) == 0 {
-		return "", false // EOF 或读错误且无内容
+func readInputLine() (string, bool) {
+	var line []byte
+	buf := make([]byte, 1)
+	for {
+		n, err := os.Stdin.Read(buf)
+		if n > 0 {
+			if buf[0] == '\n' {
+				return strings.TrimSpace(string(line)), true
+			}
+			line = append(line, buf[0])
+		}
+		if err != nil {
+			if len(line) == 0 {
+				return "", false // EOF 或读错误且无内容
+			}
+			return strings.TrimSpace(string(line)), true
+		}
 	}
-	return strings.TrimSpace(line), true
 }
 
 // promptAction 打印提示并读取一行；输入流关闭（EOF）时中止整个运行，
 // 避免非交互运行时把 EOF 当作“跳过”而静默略过所有文件
-func promptAction(r *bufio.Reader, prompt string) string {
+func promptAction(prompt string) string {
 	fmt.Print(prompt)
-	ans, ok := readInput(r)
+	ans, ok := readInputLine()
 	if !ok {
 		fmt.Println("\nInput stream closed (EOF), aborting.")
 		os.Exit(1)
@@ -363,6 +395,37 @@ func isPlainTextFile(path string) bool {
 	}
 
 	return !hasAbnormalControlChars(checkSlice)
+}
+
+// sanitizeText 把控制字符渲染成可见转义（保留 \t 与 \n），
+// 防止 staged 文件内容通过 ANSI/OSC 序列（清屏、OSC 52 剪贴板窃取等）操纵终端
+func sanitizeText(s string) string {
+	dirty := false
+	for _, r := range s {
+		if unicode.IsControl(r) && r != '\t' && r != '\n' {
+			dirty = true
+			break
+		}
+	}
+	if !dirty {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r == '\t' || r == '\n':
+			b.WriteRune(r)
+		case unicode.IsControl(r):
+			if r < 0x100 {
+				fmt.Fprintf(&b, "\\x%02X", r)
+			} else {
+				fmt.Fprintf(&b, "\\u%04X", r)
+			}
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 func hasAbnormalControlChars(data []byte) bool {
@@ -448,7 +511,7 @@ func printHashInfo(label, path string) {
 	mode := info.Mode()
 	if mode&os.ModeSymlink != 0 {
 		if target, terr := os.Readlink(path); terr == nil {
-			fmt.Printf("  type   : symlink -> %s\n", target)
+			fmt.Printf("  type   : symlink -> %s\n", sanitizeText(target))
 		}
 		sinfo, serr := os.Stat(path)
 		if serr != nil {
@@ -475,8 +538,12 @@ func printHashInfo(label, path string) {
 func printPreview(path string, maxLines int) {
 	info, err := os.Lstat(path)
 	if err == nil && info.Mode()&os.ModeSymlink != 0 {
-		target, _ := os.Readlink(path)
-		fmt.Printf("[Symlink] -> %s\n", target)
+		target, terr := os.Readlink(path)
+		if terr != nil {
+			fmt.Printf("[Symlink] (unreadable target: %v)\n", terr)
+			return
+		}
+		fmt.Printf("[Symlink] -> %s\n", sanitizeText(target))
 		return
 	}
 	if !isPlainTextFile(path) {
@@ -513,7 +580,7 @@ func printPreview(path string, maxLines int) {
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	count := 0
 	for count < maxLines && scanner.Scan() {
-		fmt.Println(scanner.Text())
+		fmt.Println(sanitizeText(scanner.Text()))
 		count++
 	}
 	if err := scanner.Err(); err != nil {
@@ -555,16 +622,38 @@ func isSameContent(src, dst string, dstLstat fs.FileInfo) bool {
 	if srcLstat.Size() != dstLstat.Size() {
 		return false
 	}
-	b1, err1 := os.ReadFile(src)
-	b2, err2 := os.ReadFile(dst)
-	if err1 != nil || err2 != nil {
+	// 流式分块比较而非 os.ReadFile 全量载入：数 GB 的“文本”文件会把进程内存
+	// 打爆；openRegularFile 同时复核 fd 仍是普通文件，避免 Lstat 之后被换成
+	// FIFO 导致阻塞读
+	f1, err := openRegularFile(src)
+	if err != nil {
 		return false
 	}
-	return bytes.Equal(b1, b2)
+	defer f1.Close()
+	f2, err := openRegularFile(dst)
+	if err != nil {
+		return false
+	}
+	defer f2.Close()
+
+	b1 := make([]byte, 64*1024)
+	b2 := make([]byte, 64*1024)
+	for {
+		n1, err1 := io.ReadFull(f1, b1)
+		n2, err2 := io.ReadFull(f2, b2)
+		if n1 != n2 || !bytes.Equal(b1[:n1], b2[:n2]) {
+			return false
+		}
+		if err1 != nil || err2 != nil {
+			eof1 := err1 == io.EOF || err1 == io.ErrUnexpectedEOF
+			eof2 := err2 == io.EOF || err2 == io.ErrUnexpectedEOF
+			return eof1 && eof2
+		}
+	}
 }
 
 func showColorDiff(oldFile, newFile string) {
-	cmd := exec.Command("diff", "-u", oldFile, newFile)
+	cmd := exec.Command(diffBin, "-u", "--", oldFile, newFile)
 	out, err := cmd.CombinedOutput()
 	// diff 退出码 0 表示相同、1 表示有差异，均属正常；退出码 2 或执行失败才是真正的错误
 	if err != nil {
@@ -578,6 +667,7 @@ func showColorDiff(oldFile, newFile string) {
 	}
 	lines := strings.Split(string(out), "\n")
 	for _, line := range lines {
+		line = sanitizeText(line)
 		switch {
 		case strings.HasPrefix(line, "---"), strings.HasPrefix(line, "+++"):
 			fmt.Printf("%s%s%s\n", colorCyan, line, colorReset)
@@ -601,7 +691,7 @@ func runSdiffMerge(oldFile, newFile string) (string, bool) {
 	tmpFile.Close()
 
 	fmt.Println("Hint: sdiff side-by-side merge (l=keep left server file, r=use right staged file, eb=edit both)")
-	cmd := exec.Command("sdiff", "-o", tmpPath, oldFile, newFile)
+	cmd := exec.Command(sdiffBin, "-o", tmpPath, "--", oldFile, newFile)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -609,9 +699,19 @@ func runSdiffMerge(oldFile, newFile string) (string, bool) {
 	if err := cmd.Run(); err != nil {
 		if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 1 {
 			fmt.Fprintf(os.Stderr, "  -> sdiff merge failed: %v\n", err)
-			os.Remove(tmpPath)
+			_ = os.Remove(tmpPath)
 			return "", false
 		}
+	}
+
+	// CreateTemp 产物固定 0600：若安装时 dst 恰好消失，该权限会被原样装进系统；
+	// 取目标文件原权限、取不到则回落 0644
+	mode := fs.FileMode(0o644)
+	if info, err := os.Stat(oldFile); err == nil && info.Mode().IsRegular() {
+		mode = info.Mode().Perm()
+	}
+	if err := os.Chmod(tmpPath, mode); err != nil {
+		fmt.Fprintf(os.Stderr, "  -> Warning: failed to set merged file permissions: %v\n", err)
 	}
 	return tmpPath, true
 }
@@ -654,12 +754,16 @@ func installFile(src, dst, backupRoot string) error {
 	}
 
 	if srcLstat.Mode()&os.ModeSymlink != 0 {
-		if exists {
-			os.Remove(dst)
-		}
+		// 先读取链接目标再动目标位置：若 Readlink 失败（staged 源被并发替换等），
+		// 不能让 dst 已经先被删除，否则报错的同时目标文件已丢失
 		target, err := os.Readlink(src)
 		if err != nil {
-			return err
+			return fmt.Errorf("read staged symlink: %w", err)
+		}
+		if exists {
+			if err := os.Remove(dst); err != nil {
+				return fmt.Errorf("remove old destination: %w", err)
+			}
 		}
 		if err := os.Symlink(target, dst); err != nil {
 			return err
@@ -728,7 +832,7 @@ func copyEntry(src, dst string, info fs.FileInfo) error {
 		}
 		if _, err := io.Copy(out, in); err != nil {
 			out.Close()
-			os.Remove(dst + ".content")
+			_ = os.Remove(dst + ".content")
 			fmt.Fprintf(os.Stderr, "  -> Warning: failed to snapshot symlink target content: %v\n", err)
 			return nil
 		}
@@ -756,7 +860,9 @@ func copyRegularFile(src, dst string, mode fs.FileMode) error {
 		return err
 	}
 	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
+	defer func() {
+		_ = os.Remove(tmpPath)
+	}()
 
 	if _, err := io.Copy(tmp, in); err != nil {
 		tmp.Close()

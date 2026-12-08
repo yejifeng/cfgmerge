@@ -78,10 +78,10 @@ task clean     # 清理 dist/
 
 ## 备份与回滚
 
-每次覆盖已有文件时，原始文件会按目标绝对路径保存在目标根目录下的时间戳目录中（默认 `dest_root=/` 时位于 `/var/backups/cfgmerge`；沙盒演练时备份随沙盒目录走）：
+每次覆盖已有文件时，原始文件会按目标绝对路径保存在目标根目录下的纳秒精度时间戳目录中（默认 `dest_root=/` 时位于 `/var/backups/cfgmerge`；沙盒演练时备份随沙盒目录走；纳秒精度避免同一秒内的两次运行互相覆盖备份）：
 
 ```
-/var/backups/cfgmerge/20261207_153000/etc/ssh/sshd_config
+/var/backups/cfgmerge/20261208_153000.123456789/etc/ssh/sshd_config
 ```
 
 回滚时把对应文件复制回原位置即可。符号链接备份时会保留链接关系本身，并在同名 `.content` 文件（如 `localtime.content`）中额外保存链接目标当时的内容快照，确保回滚数据不随目标文件日后的变化而失真。
