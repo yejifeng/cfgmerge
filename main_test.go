@@ -332,6 +332,105 @@ func TestInstallFileSymlink(t *testing.T) {
 	}
 }
 
+func TestInstallFileOverSymlinkDst(t *testing.T) {
+	tmpDir := t.TempDir()
+	backupDir := filepath.Join(tmpDir, "backups")
+
+	targetFile := filepath.Join(tmpDir, "dest", "sites-available", "default")
+	if err := os.MkdirAll(filepath.Dir(targetFile), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(targetFile, []byte("server {\n}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	linkFile := filepath.Join(tmpDir, "dest", "sites-enabled", "default")
+	if err := os.MkdirAll(filepath.Dir(linkFile), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("..", "sites-available", "default"), linkFile); err != nil {
+		t.Fatal(err)
+	}
+
+	srcFile := filepath.Join(tmpDir, "staged-default")
+	if err := os.WriteFile(srcFile, []byte("server {\n listen 443;\n}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := installFile(srcFile, linkFile, backupDir); err != nil {
+		t.Fatalf("installFile failed: %v", err)
+	}
+
+	if _, err := os.Readlink(linkFile); err == nil {
+		t.Errorf("expected dst to be replaced by a regular file, but it is still a symlink")
+	}
+	got, err := os.ReadFile(linkFile)
+	if err != nil {
+		t.Fatalf("expected regular file at dst, read failed: %v", err)
+	}
+	if string(got) != "server {\n listen 443;\n}\n" {
+		t.Errorf("unexpected installed content: %q", string(got))
+	}
+
+	// 链接指向的原文件不能被穿透写入
+	gotTarget, err := os.ReadFile(targetFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotTarget) != "server {\n}\n" {
+		t.Errorf("symlink target was clobbered through the link: %q", string(gotTarget))
+	}
+
+	// 备份中应保存链接本身（含原指向），而非穿透后的目标内容
+	bakTarget, err := os.Readlink(filepath.Join(backupDir, linkFile))
+	if err != nil {
+		t.Fatalf("expected symlink backup of original link: %v", err)
+	}
+	if bakTarget != filepath.Join("..", "sites-available", "default") {
+		t.Errorf("expected backup symlink to point to ../sites-available/default, got %s", bakTarget)
+	}
+}
+
+func TestInstallFileAtomicReplace(t *testing.T) {
+	tmpDir := t.TempDir()
+	backupDir := filepath.Join(tmpDir, "backups")
+
+	dstFile := filepath.Join(tmpDir, "dest", "etc", "app.conf")
+	if err := os.MkdirAll(filepath.Dir(dstFile), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dstFile, []byte("old=1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	srcFile := filepath.Join(tmpDir, "staged.conf")
+	if err := os.WriteFile(srcFile, []byte("new=1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := installFile(srcFile, dstFile, backupDir); err != nil {
+		t.Fatalf("installFile failed: %v", err)
+	}
+
+	got, err := os.ReadFile(dstFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "new=1\n" {
+		t.Errorf("unexpected installed content: %q", string(got))
+	}
+
+	entries, err := os.ReadDir(filepath.Dir(dstFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".cfgmerge.tmp.") {
+			t.Errorf("leftover temp file after install: %s", e.Name())
+		}
+	}
+}
+
 func TestDryRunCLIIntegration(t *testing.T) {
 	tmpDir := t.TempDir()
 	binPath := filepath.Join(tmpDir, "cfgmerge")

@@ -549,13 +549,17 @@ func installFile(src, dst, backupRoot string) error {
 		return nil
 	}
 
-	if err := copyRegularFile(src, dst, srcLstat.Mode().Perm()); err != nil {
+	finalMode := srcLstat.Mode().Perm()
+	if hasOrigMeta {
+		finalMode = origMode
+	}
+
+	if err := copyRegularFile(src, dst, finalMode); err != nil {
 		return err
 	}
 
 	if hasOrigMeta {
 		_ = os.Chown(dst, origUID, origGID)
-		_ = os.Chmod(dst, origMode)
 		fmt.Printf("  -> Updated and preserved metadata (%04o, %d:%d)\n", origMode, origUID, origGID)
 	} else {
 		_ = os.Chown(dst, 0, 0)
@@ -582,14 +586,28 @@ func copyRegularFile(src, dst string, mode fs.FileMode) error {
 	}
 	defer in.Close()
 
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	// 先写入同目录临时文件再原子重命名：中途失败不破坏原文件，且 rename 不会跟随目标符号链接
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".cfgmerge.tmp.*")
 	if err != nil {
 		return err
 	}
-	defer out.Close()
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
 
-	if _, err := io.Copy(out, in); err != nil {
+	if _, err := io.Copy(tmp, in); err != nil {
+		tmp.Close()
 		return err
 	}
-	return out.Close()
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, dst)
 }
