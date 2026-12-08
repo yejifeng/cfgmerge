@@ -25,17 +25,32 @@ var (
 	BuildTime = "unknown"
 )
 
-const (
-	colorReset  = "\033[0m"
-	colorRed    = "\033[31m"
-	colorGreen  = "\033[32m"
-	colorYellow = "\033[33m"
-	colorCyan   = "\033[36m"
+// 颜色码在检测到 stdout 为终端时才启用，管道/重定向输出不带 ANSI 转义
+var (
+	colorReset  string
+	colorRed    string
+	colorGreen  string
+	colorYellow string
+	colorCyan   string
 )
+
+func initColors() {
+	info, err := os.Stdout.Stat()
+	if err != nil || info.Mode()&os.ModeCharDevice == 0 {
+		return
+	}
+	colorReset = "\033[0m"
+	colorRed = "\033[31m"
+	colorGreen = "\033[32m"
+	colorYellow = "\033[33m"
+	colorCyan = "\033[36m"
+}
 
 const textSampleSize = 8192
 
 func main() {
+	initColors()
+
 	var dryRun bool
 	var showVersion bool
 
@@ -56,6 +71,11 @@ func main() {
 
 	args := flag.Args()
 	if len(args) < 1 {
+		flag.Usage()
+		os.Exit(1)
+	}
+	if len(args) > 2 {
+		fmt.Fprintf(os.Stderr, "Error: too many arguments (expected <staged_dir> [dest_root])\n\n")
 		flag.Usage()
 		os.Exit(1)
 	}
@@ -86,10 +106,15 @@ func main() {
 			return err
 		}
 		name := d.Name()
-		if d.IsDir() && name == ".git" {
-			return filepath.SkipDir
+		if d.IsDir() {
+			switch name {
+			case ".git", ".svn", ".hg", "CVS", ".DS_Store":
+				return filepath.SkipDir
+			}
+			return nil
 		}
-		if name == ".DS_Store" || d.IsDir() {
+		switch name {
+		case ".DS_Store", ".gitignore", ".gitattributes", ".gitmodules":
 			return nil
 		}
 		rel, err := filepath.Rel(stagedDir, path)
@@ -135,8 +160,7 @@ func main() {
 			}
 
 			for {
-				fmt.Print("Action: [i]nstall new file  [s]kip  [q]uit > ")
-				ans := readInput(reader)
+				ans := promptAction(reader, "Action: [i]nstall new file  [s]kip  [q]uit > ")
 				switch strings.ToLower(ans) {
 				case "i":
 					if err := installFile(srcFile, dstFile, backupRoot); err != nil {
@@ -176,8 +200,7 @@ func main() {
 			}
 
 			for {
-				fmt.Print("Action: [i]nstall overwrite  [h]ash again  [s]kip  [q]uit > ")
-				ans := readInput(reader)
+				ans := promptAction(reader, "Action: [i]nstall overwrite  [h]ash again  [s]kip  [q]uit > ")
 				switch strings.ToLower(ans) {
 				case "i":
 					if err := installFile(srcFile, dstFile, backupRoot); err != nil {
@@ -209,8 +232,7 @@ func main() {
 		}
 
 		for {
-			fmt.Print("Action: [i]nstall overwrite  [m]erge (sdiff)  [d]iff again  [s]kip  [q]uit > ")
-			ans := readInput(reader)
+			ans := promptAction(reader, "Action: [i]nstall overwrite  [m]erge (sdiff)  [d]iff again  [s]kip  [q]uit > ")
 			switch strings.ToLower(ans) {
 			case "i":
 				if err := installFile(srcFile, dstFile, backupRoot); err != nil {
@@ -222,11 +244,12 @@ func main() {
 				if ok {
 					fmt.Println("--- Merged Result Preview ---")
 					showColorDiff(dstFile, mergedTmp)
-					fmt.Print("Install merged file? [y/n] > ")
-					confirm := strings.ToLower(readInput(reader))
+					confirm := strings.ToLower(promptAction(reader, "Install merged file? [y/n] > "))
 					if confirm == "y" {
 						if err := installFile(mergedTmp, dstFile, backupRoot); err != nil {
 							fmt.Fprintf(os.Stderr, "  -> Install failed: %v\n", err)
+							fmt.Printf("  -> Merged file kept for retry: %s\n", mergedTmp)
+							goto nextFile
 						}
 						os.Remove(mergedTmp)
 						goto nextFile
@@ -260,9 +283,24 @@ func main() {
 	}
 }
 
-func readInput(r *bufio.Reader) string {
-	line, _ := r.ReadString('\n')
-	return strings.TrimSpace(line)
+func readInput(r *bufio.Reader) (string, bool) {
+	line, err := r.ReadString('\n')
+	if err != nil && len(line) == 0 {
+		return "", false // EOF 或读错误且无内容
+	}
+	return strings.TrimSpace(line), true
+}
+
+// promptAction 打印提示并读取一行；输入流关闭（EOF）时中止整个运行，
+// 避免非交互运行时把 EOF 当作“跳过”而静默略过所有文件
+func promptAction(r *bufio.Reader, prompt string) string {
+	fmt.Print(prompt)
+	ans, ok := readInput(r)
+	if !ok {
+		fmt.Println("\nInput stream closed (EOF), aborting.")
+		os.Exit(1)
+	}
+	return ans
 }
 
 func isPlainTextFile(path string) bool {
@@ -338,6 +376,26 @@ func hasAbnormalControlChars(data []byte) bool {
 	return false
 }
 
+// permBits 返回包含 setuid/setgid/sticky 的完整权限位，用于 chmod 与备份
+func permBits(m fs.FileMode) fs.FileMode {
+	return m.Perm() | m&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky)
+}
+
+// modeOctal 把 os.FileMode 转成传统 4 位八进制权限表示（含特殊位，如 4755）
+func modeOctal(m fs.FileMode) string {
+	bits := uint32(m.Perm())
+	if m&os.ModeSetuid != 0 {
+		bits |= 0o4000
+	}
+	if m&os.ModeSetgid != 0 {
+		bits |= 0o2000
+	}
+	if m&os.ModeSticky != 0 {
+		bits |= 0o1000
+	}
+	return fmt.Sprintf("%04o", bits)
+}
+
 func sha256File(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -353,34 +411,43 @@ func sha256File(path string) (string, error) {
 }
 
 func printBinaryComparison(dstFile, srcFile string) {
-	dstHash, dstErr := sha256File(dstFile)
-	srcHash, srcErr := sha256File(srcFile)
+	printHashInfo("Destination", dstFile)
+	printHashInfo("Staged     ", srcFile)
+}
 
-	dstInfo, _ := os.Stat(dstFile)
-	srcInfo, _ := os.Stat(srcFile)
-
-	var dstSize, srcSize int64 = -1, -1
-	if dstInfo != nil {
-		dstSize = dstInfo.Size()
+// printHashInfo 用 Lstat 语义展示单个文件：符号链接会注明指向并展示目标内容摘要，
+// 目录/FIFO/设备等特殊文件只标注类型、不读取内容（避免阻塞在无写者的 FIFO 上）
+func printHashInfo(label, path string) {
+	fmt.Printf("%s (%s):\n", label, path)
+	info, err := os.Lstat(path)
+	if err != nil {
+		fmt.Printf("  error  : %v\n", err)
+		return
 	}
-	if srcInfo != nil {
-		srcSize = srcInfo.Size()
+	mode := info.Mode()
+	if mode&os.ModeSymlink != 0 {
+		if target, terr := os.Readlink(path); terr == nil {
+			fmt.Printf("  type   : symlink -> %s\n", target)
+		}
+		sinfo, serr := os.Stat(path)
+		if serr != nil {
+			fmt.Printf("  (symlink target is missing or unreadable)\n")
+			return
+		}
+		if !sinfo.Mode().IsRegular() {
+			fmt.Printf("  (symlink target is not a regular file, content not read)\n")
+			return
+		}
+		info = sinfo
+	} else if !mode.IsRegular() {
+		fmt.Printf("  type   : special file (%s), content not read\n", mode.String())
+		return
 	}
-
-	fmt.Printf("Destination (%s):\n", dstFile)
-	fmt.Printf("  size   : %d\n", dstSize)
-	if dstErr != nil {
-		fmt.Printf("  sha256 : error (%v)\n", dstErr)
+	fmt.Printf("  size   : %d\n", info.Size())
+	if sum, herr := sha256File(path); herr != nil {
+		fmt.Printf("  sha256 : error (%v)\n", herr)
 	} else {
-		fmt.Printf("  sha256 : %s\n", dstHash)
-	}
-
-	fmt.Printf("Staged      (%s):\n", srcFile)
-	fmt.Printf("  size   : %d\n", srcSize)
-	if srcErr != nil {
-		fmt.Printf("  sha256 : error (%v)\n", srcErr)
-	} else {
-		fmt.Printf("  sha256 : %s\n", srcHash)
+		fmt.Printf("  sha256 : %s\n", sum)
 	}
 }
 
@@ -409,15 +476,21 @@ func printPreview(path string, maxLines int) {
 
 	f, err := os.Open(path)
 	if err != nil {
+		fmt.Printf("  (preview unavailable: %v)\n", err)
 		return
 	}
 	defer f.Close()
 
+	// 单行上限放宽到 1MB，避免压缩 JSON/base64 等超长行让预览静默输出为空
 	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	count := 0
-	for scanner.Scan() && count < maxLines {
+	for count < maxLines && scanner.Scan() {
 		fmt.Println(scanner.Text())
 		count++
+	}
+	if err := scanner.Err(); err != nil {
+		fmt.Printf("  (preview truncated: %v)\n", err)
 	}
 }
 
@@ -433,6 +506,11 @@ func isSameContent(src, dst string, dstLstat fs.FileInfo) bool {
 		t1, _ := os.Readlink(src)
 		t2, _ := os.Readlink(dst)
 		return t1 == t2
+	}
+
+	// 目录/FIFO/设备/socket 等特殊文件直接视为不同，不做读取比较（FIFO 读打开会永久阻塞）
+	if !srcLstat.Mode().IsRegular() || !dstLstat.Mode().IsRegular() {
+		return false
 	}
 
 	if !isPlainTextFile(src) || !isPlainTextFile(dst) {
@@ -541,7 +619,7 @@ func installFile(src, dst, backupRoot string) error {
 			if stat, ok := dstLstat.Sys().(*syscall.Stat_t); ok {
 				origUID = int(stat.Uid)
 				origGID = int(stat.Gid)
-				origMode = dstLstat.Mode().Perm()
+				origMode = permBits(dstLstat.Mode())
 				hasOrigMeta = true
 			}
 		}
@@ -563,6 +641,10 @@ func installFile(src, dst, backupRoot string) error {
 		return nil
 	}
 
+	if !srcLstat.Mode().IsRegular() {
+		return fmt.Errorf("refusing to install special file (mode %s)", srcLstat.Mode().String())
+	}
+
 	finalMode := srcLstat.Mode().Perm()
 	if hasOrigMeta {
 		finalMode = origMode
@@ -573,10 +655,13 @@ func installFile(src, dst, backupRoot string) error {
 	}
 
 	if hasOrigMeta {
+		// 先 chown 再 chmod：chown（即使属主不变）可能清掉 setuid/setgid，必须事后补权限
 		if err := os.Chown(dst, origUID, origGID); err != nil {
-			fmt.Fprintf(os.Stderr, "  -> Warning: failed to preserve ownership %d:%d: %v (permissions %04o were preserved)\n", origUID, origGID, err, origMode)
+			fmt.Fprintf(os.Stderr, "  -> Warning: failed to preserve ownership %d:%d: %v (permissions %s were preserved)\n", origUID, origGID, err, modeOctal(origMode))
+		} else if err := os.Chmod(dst, finalMode); err != nil {
+			fmt.Fprintf(os.Stderr, "  -> Warning: failed to restore permission bits (%s): %v\n", modeOctal(origMode), err)
 		} else {
-			fmt.Printf("  -> Updated and preserved metadata (%04o, %d:%d)\n", origMode, origUID, origGID)
+			fmt.Printf("  -> Updated and preserved metadata (%s, %d:%d)\n", modeOctal(origMode), origUID, origGID)
 		}
 	} else {
 		if os.Geteuid() == 0 {
@@ -613,7 +698,10 @@ func copyEntry(src, dst string, info fs.FileInfo) error {
 		}
 		return nil
 	}
-	return copyRegularFile(src, dst, info.Mode().Perm())
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing to back up special file (mode %s)", info.Mode().String())
+	}
+	return copyRegularFile(src, dst, permBits(info.Mode()))
 }
 
 func copyRegularFile(src, dst string, mode fs.FileMode) error {

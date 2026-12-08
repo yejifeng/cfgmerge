@@ -11,7 +11,7 @@
 - **符号链接支持**：正确比较、安装和备份符号链接
 - **dry-run 预览**：`--dry-run` / `-n` 只查看差异和统计，不写盘、不备份
 - **零依赖**：仅使用 Go 标准库，静态编译（CGO_ENABLED=0），依赖系统自带的 `diff` / `sdiff` 命令
-- **跳过噪声文件**：自动忽略暂存目录中的 `.git/` 和 `.DS_Store`
+- **跳过噪声文件**：自动忽略暂存目录中的 VCS 元数据目录（`.git/`、`.svn/`、`.hg/`、`CVS/`）以及 `.DS_Store`、`.gitignore`、`.gitattributes`、`.gitmodules` 文件
 
 ## 安装
 
