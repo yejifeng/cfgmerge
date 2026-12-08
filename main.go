@@ -272,19 +272,17 @@ func main() {
 				}
 				goto nextFile
 			case "m":
-				mergedTmp, mergedMode, ok := runSdiffMerge(dstFile, srcFile)
+				mergedTmp, ok := runSdiffMerge(dstFile, srcFile)
 				if ok {
 					fmt.Println("--- Merged Result Preview ---")
 					showColorDiff(dstFile, mergedTmp)
 					confirm := strings.ToLower(promptAction("Install merged file? [y/n] > "))
 					if confirm == "y" {
-						// 确认安装时才放宽临时文件权限；中止（EOF）时 0600 副本不会滞留 /tmp
-						if err := os.Chmod(mergedTmp, mergedMode); err != nil {
-							fmt.Fprintf(os.Stderr, "  -> Warning: failed to set merged file permissions: %v\n", err)
-						}
+						// mergedTmp 全程保持 0600：安装权限由 installFile 经 copyRegularFile 设置，
+						// 临时文件自身权限不影响结果，失败滞留 /tmp 时也不会被其他用户读取
 						if err := installFile(mergedTmp, dstFile, backupRoot); err != nil {
 							fmt.Fprintf(os.Stderr, "  -> Install failed: %v\n", err)
-							fmt.Printf("  -> Merged file kept for retry: %s\n", mergedTmp)
+							fmt.Printf("  -> Merged file kept for retry (mode 0600): %s\n", mergedTmp)
 							goto nextFile
 						}
 						_ = os.Remove(mergedTmp)
@@ -315,9 +313,12 @@ func main() {
 	} else if changed == 0 {
 		fmt.Printf("Check complete: scanned %d file(s), all match destination.\n", total)
 	} else {
-		fmt.Printf("Done: scanned %d file(s), processed %d change(s).\n", total, changed)
+		fmt.Printf("Done: scanned %d file(s), found %d change(s).\n", total, changed)
 	}
 }
+
+// maxInputLineLen 限制交互输入行长，防止非交互误用（stdin 接无换行大流）时内存无限增长
+const maxInputLineLen = 4096
 
 func readInputLine() (string, bool) {
 	var line []byte
@@ -328,7 +329,10 @@ func readInputLine() (string, bool) {
 			if buf[0] == '\n' {
 				return strings.TrimSpace(string(line)), true
 			}
-			line = append(line, buf[0])
+			// 超长输入截断后不会匹配任何合法选项，走 Invalid input 分支
+			if len(line) < maxInputLineLen {
+				line = append(line, buf[0])
+			}
 		}
 		if err != nil {
 			if len(line) == 0 {
@@ -722,11 +726,11 @@ func showColorDiff(oldFile, newFile string) {
 	}
 }
 
-func runSdiffMerge(oldFile, newFile string) (string, fs.FileMode, bool) {
+func runSdiffMerge(oldFile, newFile string) (string, bool) {
 	tmpFile, err := os.CreateTemp("", "cfgmerge.merge.*")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "  -> Error creating merge temp file: %v\n", err)
-		return "", 0, false
+		return "", false
 	}
 	tmpPath := tmpFile.Name()
 	tmpFile.Close()
@@ -741,18 +745,13 @@ func runSdiffMerge(oldFile, newFile string) (string, fs.FileMode, bool) {
 		if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 1 {
 			fmt.Fprintf(os.Stderr, "  -> sdiff merge failed: %v\n", err)
 			_ = os.Remove(tmpPath)
-			return "", 0, false
+			return "", false
 		}
 	}
 
-	// 临时文件保持 CreateTemp 的 0600，直到用户确认安装才由调用方放宽：
-	// 若提前改成目标权限（常见 0644），用户中止（EOF）时 /tmp 会滞留一份全员可读的合并结果。
-	// 返回的目标模式取自 oldFile 原权限、取不到则回落 0644
-	mode := fs.FileMode(0o644)
-	if info, err := os.Stat(oldFile); err == nil && info.Mode().IsRegular() {
-		mode = info.Mode().Perm()
-	}
-	return tmpPath, mode, true
+	// 临时文件全程保持 CreateTemp 的 0600；安装权限由 installFile 按目标原权限
+	// 经 copyRegularFile 设置，与临时文件自身权限无关
+	return tmpPath, true
 }
 
 func installFile(src, dst, backupRoot string) error {

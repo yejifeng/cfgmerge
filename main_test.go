@@ -94,7 +94,7 @@ func TestRunSdiffMergeMissingSdiffBinary(t *testing.T) {
 	sdiffBin = "/nonexistent/sdiff"
 	t.Cleanup(func() { sdiffBin = oldBin })
 
-	mergedTmp, _, ok := runSdiffMerge("/nonexistent/old.conf", "/nonexistent/new.conf")
+	mergedTmp, ok := runSdiffMerge("/nonexistent/old.conf", "/nonexistent/new.conf")
 	if ok {
 		t.Errorf("expected merge to fail when sdiff is unavailable")
 	}
@@ -114,7 +114,7 @@ func TestRunSdiffMergeEmptyResultIsInstallable(t *testing.T) {
 	sdiffBin = script
 	t.Cleanup(func() { sdiffBin = oldBin })
 
-	mergedTmp, _, ok := runSdiffMerge("/nonexistent/old.conf", "/nonexistent/new.conf")
+	mergedTmp, ok := runSdiffMerge("/nonexistent/old.conf", "/nonexistent/new.conf")
 	if !ok {
 		t.Fatalf("expected empty merge result to be treated as success (installable)")
 	}
@@ -894,7 +894,7 @@ func TestRunSdiffMergeTroubleExitCode(t *testing.T) {
 	var mergedTmp string
 	var ok bool
 	errOut := captureStderr(t, func() {
-		mergedTmp, _, ok = runSdiffMerge("/nonexistent/old.conf", "/nonexistent/new.conf")
+		mergedTmp, ok = runSdiffMerge("/nonexistent/old.conf", "/nonexistent/new.conf")
 	})
 	if ok {
 		t.Errorf("expected sdiff exit 2 to be treated as failure")
@@ -1378,7 +1378,7 @@ func TestReadInputLineEOFWithoutNewline(t *testing.T) {
 	}
 }
 
-func TestRunSdiffMergePreservesPermissions(t *testing.T) {
+func TestRunSdiffMergeTempStays0600(t *testing.T) {
 	tmpDir := t.TempDir()
 	oldFile := filepath.Join(tmpDir, "old.conf")
 	if err := os.WriteFile(oldFile, []byte("key=value\n"), 0640); err != nil {
@@ -1394,7 +1394,7 @@ func TestRunSdiffMergePreservesPermissions(t *testing.T) {
 	sdiffBin = script
 	t.Cleanup(func() { sdiffBin = oldBin })
 
-	mergedTmp, mergedMode, ok := runSdiffMerge(oldFile, oldFile)
+	mergedTmp, ok := runSdiffMerge(oldFile, oldFile)
 	if !ok {
 		t.Fatalf("expected merge to succeed")
 	}
@@ -1404,12 +1404,10 @@ func TestRunSdiffMergePreservesPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 临时文件在确认安装前必须保持 CreateTemp 的 0600，避免中止时敏感内容滞留 /tmp
+	// 临时文件必须全程保持 CreateTemp 的 0600：安装权限由 installFile 经
+	// copyRegularFile 设置，滞留 /tmp 的副本不能被其他用户读取
 	if info.Mode().Perm() != 0o600 {
-		t.Errorf("expected merged temp file to stay 0600 before install, got %04o", info.Mode().Perm())
-	}
-	if mergedMode != 0o640 {
-		t.Errorf("expected merged mode 0640 derived from old file, got %04o", mergedMode)
+		t.Errorf("expected merged temp file to stay 0600, got %04o", info.Mode().Perm())
 	}
 }
 
