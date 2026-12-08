@@ -190,6 +190,20 @@ func TestIsPlainTextFile(t *testing.T) {
 	}
 }
 
+func TestIsPlainTextFileLargeTailBinary(t *testing.T) {
+	tmpDir := t.TempDir()
+	largeWithTailNul := filepath.Join(tmpDir, "tail_nul.conf")
+	prefix := bytes.Repeat([]byte("line=ok\n"), 2000) // ~16KB
+	tail := append(bytes.Repeat([]byte("a"), 200), 0x00, 'b')
+	data := append(prefix, tail...)
+	if err := os.WriteFile(largeWithTailNul, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if isPlainTextFile(largeWithTailNul) {
+		t.Errorf("expected large file with NUL byte near tail to be detected as non-plain-text")
+	}
+}
+
 func TestIsSameContent(t *testing.T) {
 	tmpDir := t.TempDir()
 
@@ -680,6 +694,63 @@ func TestInstallFilePreservesSpecialBits(t *testing.T) {
 	}
 }
 
+func TestCopyRegularFileRejectsChangedSource(t *testing.T) {
+	tmpDir := t.TempDir()
+	srcFile := filepath.Join(tmpDir, "src.conf")
+	dstFile := filepath.Join(tmpDir, "dst.conf")
+	if err := os.WriteFile(srcFile, []byte("initial"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	staleInfo, err := os.Lstat(srcFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 替换为不同 inode / 大小的新文件模拟并发替换
+	if err := os.Remove(srcFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srcFile, []byte("replaced-longer-content"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	err = copyRegularFile(srcFile, dstFile, 0644, staleInfo)
+	if err == nil || !strings.Contains(err.Error(), "changed during operation") {
+		t.Fatalf("expected changed during operation error, got: %v", err)
+	}
+	if _, statErr := os.Lstat(dstFile); !os.IsNotExist(statErr) {
+		t.Errorf("dstFile must not be created when copyRegularFile rejects changed source")
+	}
+}
+
+func TestValidateRelPathAndEnsureDirNoSymlink(t *testing.T) {
+	if err := validateRelPath("etc/app.conf"); err != nil {
+		t.Errorf("expected valid rel path to pass, got: %v", err)
+	}
+	for _, bad := range []string{"", ".", "..", "../etc/passwd", "/etc/passwd"} {
+		if err := validateRelPath(bad); err == nil {
+			t.Errorf("expected invalid rel path %q to fail", bad)
+		}
+	}
+
+	tmpDir := t.TempDir()
+	baseDir := filepath.Join(tmpDir, "base")
+	if err := ensureDirNoSymlink(baseDir, "a/b/c", 0755); err != nil {
+		t.Fatalf("expected nested dir creation to succeed: %v", err)
+	}
+	info, err := os.Stat(filepath.Join(baseDir, "a/b/c"))
+	if err != nil || !info.IsDir() {
+		t.Fatalf("expected directory a/b/c to exist, err=%v", err)
+	}
+
+	fileAsComponent := filepath.Join(baseDir, "a", "not_dir")
+	if err := os.WriteFile(fileAsComponent, []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureDirNoSymlink(baseDir, "a/not_dir/sub", 0755); err == nil {
+		t.Errorf("expected error when path component is a regular file")
+	}
+}
+
 func TestSpecialFilesDoNotBlockOrClobber(t *testing.T) {
 	tmpDir := t.TempDir()
 	backupDir := filepath.Join(tmpDir, "backups")
@@ -915,7 +986,11 @@ func TestInstallFileOverDirectoryDst(t *testing.T) {
 	backupDir := filepath.Join(tmpDir, "backups")
 
 	dstDir := filepath.Join(destDir, "etc", "app")
-	if err := os.MkdirAll(filepath.Join(dstDir, "inner"), 0755); err != nil {
+	innerFile := filepath.Join(dstDir, "inner", "keep.conf")
+	if err := os.MkdirAll(filepath.Dir(innerFile), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(innerFile, []byte("keep=1\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -930,6 +1005,10 @@ func TestInstallFileOverDirectoryDst(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "backup failed") {
 		t.Errorf("expected backup failure for directory dst, got: %v", err)
+	}
+	gotInner, rerr := os.ReadFile(innerFile)
+	if rerr != nil || string(gotInner) != "keep=1\n" {
+		t.Errorf("expected existing directory tree to remain untouched, got err=%v content=%q", rerr, string(gotInner))
 	}
 }
 
@@ -986,12 +1065,6 @@ func TestDryRunCLIIntegration(t *testing.T) {
 	stagedDir := filepath.Join(tmpDir, "staged")
 	destDir := filepath.Join(tmpDir, "dest")
 
-	// Populate staged directory with:
-	// 1) ignored .git and .DS_Store files
-	// 2) an identical file (should be skipped silently)
-	// 3) a modified file (should trigger DIFF DETECTED)
-	// 4) a modified binary file (should trigger BINARY DIFF DETECTED)
-	// 5) a brand new file (should trigger NEW FILE)
 	if err := os.MkdirAll(filepath.Join(stagedDir, ".git"), 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -1012,7 +1085,6 @@ func TestDryRunCLIIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Identical file
 	if err := os.WriteFile(filepath.Join(stagedDir, "etc", "hosts"), []byte("127.0.0.1 localhost\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -1020,7 +1092,6 @@ func TestDryRunCLIIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Modified file
 	if err := os.WriteFile(filepath.Join(stagedDir, "etc", "rc.conf"), []byte("hostname=\"web02\"\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -1028,7 +1099,6 @@ func TestDryRunCLIIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Modified binary file
 	binSrcData := []byte{0x89, 'P', 'N', 'G', 0x00, 0x02}
 	binDstData := []byte{0x89, 'P', 'N', 'G', 0x00, 0x01}
 	if err := os.WriteFile(filepath.Join(stagedDir, "etc", "logo.png"), binSrcData, 0644); err != nil {
@@ -1038,7 +1108,6 @@ func TestDryRunCLIIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// New file
 	if err := os.MkdirAll(filepath.Join(stagedDir, "usr", "local", "etc"), 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -1046,7 +1115,6 @@ func TestDryRunCLIIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Execute CLI with --dry-run
 	runCmd := exec.Command(binPath, "--dry-run", stagedDir, destDir)
 	outBytes, err := runCmd.CombinedOutput()
 	output := string(outBytes)
@@ -1057,7 +1125,6 @@ func TestDryRunCLIIntegration(t *testing.T) {
 	binSrcHash := sha256.Sum256(binSrcData)
 	binDstHash := sha256.Sum256(binDstData)
 
-	// Verify expected CLI output markers
 	expectedMarkers := []string{
 		"[DRY-RUN mode enabled",
 		"[NEW FILE]",
@@ -1077,7 +1144,6 @@ func TestDryRunCLIIntegration(t *testing.T) {
 		}
 	}
 
-	// Ensure identical file and ignored files were NOT reported as changes
 	if strings.Contains(output, "hosts") {
 		t.Errorf("expected identical file 'hosts' to be skipped silently, output:\n%s", output)
 	}
@@ -1085,7 +1151,6 @@ func TestDryRunCLIIntegration(t *testing.T) {
 		t.Errorf("expected metadata files (.git/.DS_Store) to be ignored, output:\n%s", output)
 	}
 
-	// Strictly verify destination filesystem was NOT modified during --dry-run
 	if _, err := os.Stat(filepath.Join(destDir, "usr", "local", "etc", "app.conf")); !os.IsNotExist(err) {
 		t.Errorf("dry-run must not create new files on disk")
 	}
@@ -1112,11 +1177,13 @@ func TestControlCharFileNameSkippedCLI(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(stagedDir, "etc", "good.conf"), []byte("good=true\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	// 文件名含控制字符（0x01 与 ANSI ESC）：不得被回显或安装，也不得中断其余文件的处理
 	if err := os.WriteFile(filepath.Join(stagedDir, "etc", "bad\x01name.conf"), []byte("evil=true\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(stagedDir, "etc", "\x1b[2Jesc.conf"), []byte("evil=true\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stagedDir, "etc", "bidi\u202e.conf"), []byte("evil=true\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(stagedDir, "etc", "evil\x02dir"), 0755); err != nil {
@@ -1139,13 +1206,13 @@ func TestControlCharFileNameSkippedCLI(t *testing.T) {
 	if !strings.Contains(output, "Scanned 1 file(s)") {
 		t.Errorf("expected only the normal file to be scanned, output:\n%s", output)
 	}
-	for _, poisoned := range []string{"bad\x01name.conf", "\x1b[2Jesc.conf", "nested.conf"} {
+	for _, poisoned := range []string{"bad\x01name.conf", "\x1b[2Jesc.conf", "bidi\u202e.conf", "nested.conf"} {
 		if strings.Contains(output, poisoned) {
-			t.Errorf("entry with control character in name must be skipped, got %q in output:\n%s", poisoned, output)
+			t.Errorf("entry with control or bidi character in name must be skipped, got %q in output:\n%s", poisoned, output)
 		}
 	}
-	if !strings.Contains(output, "Skip: control character in file name") {
-		t.Errorf("expected skip warning for control-character file names, output:\n%s", output)
+	if !strings.Contains(output, "Skip: control or unsafe character in file name") {
+		t.Errorf("expected skip warning for control/unsafe file names, output:\n%s", output)
 	}
 	if _, err := os.Stat(filepath.Join(destDir, "etc", "bad\x01name.conf")); !os.IsNotExist(err) {
 		t.Errorf("file with control character must not be installed")
@@ -1175,7 +1242,6 @@ func TestInteractiveInstallCLIIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 第一次运行：选择 [s]kip，目标文件必须原样保留且不产生备份
 	runCmd := exec.Command(binPath, stagedDir, destDir)
 	runCmd.Stdin = strings.NewReader("s\n")
 	output := func() string {
@@ -1202,7 +1268,6 @@ func TestInteractiveInstallCLIIntegration(t *testing.T) {
 		t.Errorf("skip must not create backups")
 	}
 
-	// 第二次运行：选择 [i]nstall，内容更新、0600 权限保留、备份落在 dest_root 下
 	runCmd = exec.Command(binPath, stagedDir, destDir)
 	runCmd.Stdin = strings.NewReader("i\n")
 	outBytes, err := runCmd.CombinedOutput()
@@ -1231,7 +1296,6 @@ func TestInteractiveInstallCLIIntegration(t *testing.T) {
 		t.Errorf("expected original permissions 0600 to be preserved, got %04o", info.Mode().Perm())
 	}
 
-	// 备份保留目标机的绝对路径结构：backupRoot + dst 绝对路径
 	bakMatches, err := filepath.Glob(filepath.Join(destDir, "var", "backups", "cfgmerge", "*", dstFile))
 	if err != nil || len(bakMatches) != 1 {
 		t.Fatalf("expected exactly one backup under dest_root/var/backups/cfgmerge, got %v (err: %v)", bakMatches, err)
@@ -1272,7 +1336,6 @@ func TestVersionCLIIntegration(t *testing.T) {
 func TestBinaryEdgeCases(t *testing.T) {
 	tmpDir := t.TempDir()
 
-	// 1. 含异常控制字符（如 0x01）的 XML 文件应识别为非纯文本
 	ctrlXML := filepath.Join(tmpDir, "bad_ctrl.xml")
 	if err := os.WriteFile(ctrlXML, []byte("<root>\x01</root>"), 0644); err != nil {
 		t.Fatal(err)
@@ -1281,7 +1344,6 @@ func TestBinaryEdgeCases(t *testing.T) {
 		t.Errorf("expected XML with abnormal control char 0x01 to be non-plain-text")
 	}
 
-	// 2. 纯文本与二进制混合比较应返回 false
 	txtFile := filepath.Join(tmpDir, "item.dat")
 	binFile := filepath.Join(tmpDir, "item_bin.dat")
 	if err := os.WriteFile(txtFile, []byte("hello"), 0644); err != nil {
@@ -1299,7 +1361,6 @@ func TestBinaryEdgeCases(t *testing.T) {
 		t.Errorf("expected plain text vs binary file to return false")
 	}
 
-	// 3. 超过 textSampleSize 的纯文本文件仍应判定为纯文本，且同内容返回 true
 	largeTextA := filepath.Join(tmpDir, "large_a.conf")
 	largeTextB := filepath.Join(tmpDir, "large_b.conf")
 	largeTextData := append(bytes.Repeat([]byte("line=ok\n"), 2000), []byte("tail=1\n")...)
@@ -1321,7 +1382,6 @@ func TestBinaryEdgeCases(t *testing.T) {
 		t.Errorf("expected identical large plain text files to return true")
 	}
 
-	// 4. 超过 textSampleSize 但采样窗口内含 NUL 的文件应识别为非纯文本
 	largeBin := filepath.Join(tmpDir, "large.bin")
 	largeBinData := append([]byte("prefix\x00"), bytes.Repeat([]byte("a"), textSampleSize+100)...)
 	if err := os.WriteFile(largeBin, largeBinData, 0644); err != nil {
@@ -1334,7 +1394,7 @@ func TestBinaryEdgeCases(t *testing.T) {
 
 func TestIsSameContentStreamingCompare(t *testing.T) {
 	tmpDir := t.TempDir()
-	base := bytes.Repeat([]byte("0123456789abcdef\n"), 9000) // 153000 bytes, spans 3 chunks
+	base := bytes.Repeat([]byte("0123456789abcdef\n"), 9000)
 	if len(base) <= 2*64*1024 {
 		t.Fatalf("test data must exceed two comparison chunks, got %d", len(base))
 	}
@@ -1351,11 +1411,11 @@ func TestIsSameContentStreamingCompare(t *testing.T) {
 	fileSame := write("same.conf", base)
 
 	secondChunk := append([]byte(nil), base...)
-	secondChunk[70000] = 'X' // within second 64KB chunk
+	secondChunk[70000] = 'X'
 	fileSecond := write("second.conf", secondChunk)
 
 	lastChunk := append([]byte(nil), base...)
-	lastChunk[len(lastChunk)-1] = 'X' // within final partial chunk
+	lastChunk[len(lastChunk)-1] = 'X'
 	fileLast := write("last.conf", lastChunk)
 
 	infoSame, err := os.Lstat(fileSame)
@@ -1392,6 +1452,7 @@ func TestSanitizeText(t *testing.T) {
 		{"\x1b[2Jclear\x1b]0;title\x07", `\x1B[2Jclear\x1B]0;title\x07`},
 		{"a\x00b\x0bc", `a\x00b\x0Bc`},
 		{"a\u009bb", `a\x9Bb`},
+		{"a\u202eb", `a\u202Eb`},
 		{"utf8: \u4e2d\u6587 \u00e9", "utf8: \u4e2d\u6587 \u00e9"},
 	}
 	for _, c := range cases {
@@ -1404,8 +1465,6 @@ func TestSanitizeText(t *testing.T) {
 func TestPrintPreviewSanitizesEscapeSequences(t *testing.T) {
 	tmpDir := t.TempDir()
 	file := filepath.Join(tmpDir, "evil.conf")
-	// C1 控制字符（U+009B=CSI）的 UTF-8 编码字节均 >= 0x20，文件仍被判定为纯文本，
-	// 内容会进入逐行输出路径——这是转义注入的真实向量（ESC 字节则会被判为二进制）
 	if err := os.WriteFile(file, []byte("\u009b[2Jhidden\u009b]52;c;AAA\u009c\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -1447,18 +1506,15 @@ func TestPrintPreviewShowsFullTextFile(t *testing.T) {
 }
 
 func TestLineRowsAndPagerWrapping(t *testing.T) {
-	// ANSI 颜色序列不占可见列宽
 	colored := "\033[32m12345678\033[0m"
 	if got := lineRows(colored, 8); got != 1 {
 		t.Errorf("expected colored 8-char line to take 1 row at width 8, got %d", got)
 	}
 
-	// 超长 ASCII 行按宽度折行计入多行
 	if got := lineRows("123456789", 8); got != 2 {
 		t.Errorf("expected 9-char line at width 8 to take 2 rows, got %d", got)
 	}
 
-	// CJK 全角字符占 2 列，4 个全角字符在 8 列宽下占 1 行，5 个占 2 行
 	if got := lineRows("中文配置", 8); got != 1 {
 		t.Errorf("expected 4 wide runes at width 8 to take 1 row, got %d", got)
 	}
@@ -1466,7 +1522,6 @@ func TestLineRowsAndPagerWrapping(t *testing.T) {
 		t.Errorf("expected 5 wide runes at width 8 to take 2 rows, got %d", got)
 	}
 
-	// 非终端（管道）时 enabled 为 false，直接输出不阻塞
 	p := newLinePager(true, nil)
 	out := captureStdout(t, func() {
 		p.Println("header-1")
@@ -1495,8 +1550,6 @@ func TestReadInputLineTypeAhead(t *testing.T) {
 	}
 	_ = w.Close()
 
-	// 回归背景：bufio 整块预读会把后续行截留在 Go 进程缓冲里，
-	// 导致共享 stdin 的 sdiff 提前读到 EOF；逐字节读取不得吞掉 "d\n"
 	line, ok := readInputLine()
 	if !ok || line != "m" {
 		t.Errorf("first line = %q, %v; want %q, true", line, ok, "m")
@@ -1563,8 +1616,6 @@ func TestRunSdiffMergeTempStays0600(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 临时文件必须全程保持 CreateTemp 的 0600：安装权限由 installFile 经
-	// copyRegularFile 设置，滞留 /tmp 的副本不能被其他用户读取
 	if info.Mode().Perm() != 0o600 {
 		t.Errorf("expected merged temp file to stay 0600, got %04o", info.Mode().Perm())
 	}
@@ -1573,7 +1624,6 @@ func TestRunSdiffMergeTempStays0600(t *testing.T) {
 func TestShowColorDiffErrorPathSanitizesOutput(t *testing.T) {
 	fakeBin := t.TempDir()
 	script := filepath.Join(fakeBin, "diff")
-	// stderr 输出含 U+009B（C1/CSI）的行并以退出码 2 结束，触发 showColorDiff 错误路径
 	scriptContent := "#!/bin/sh\nprintf '\\302\\233[2Jpoisoned\\n' >&2\nexit 2\n"
 	if err := os.WriteFile(script, []byte(scriptContent), 0755); err != nil {
 		t.Fatal(err)
@@ -1624,7 +1674,6 @@ func TestInstallFileSymlinkTargetSanitized(t *testing.T) {
 	if !strings.Contains(out, `-> \x9B[2Jevil-target`) {
 		t.Errorf("expected symlink target sanitized in output, got: %q", out)
 	}
-	// 净化只影响显示：dst 上创建的链接目标必须是原样字节
 	got, err := os.Readlink(dstLink)
 	if err != nil {
 		t.Fatalf("expected installed symlink to exist: %v", err)
@@ -1659,9 +1708,7 @@ func TestWaitForSpaceKeys(t *testing.T) {
 		}
 	}
 
-	// 忽略无关按键，遇到空格返回 false（继续翻页）
 	runCase("x\r\n ", false)
-	// 遇到 q / Q 返回 true（退出当前文件预览）
 	runCase("a\nq", true)
 	runCase("Q", true)
 }
