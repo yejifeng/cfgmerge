@@ -53,6 +53,15 @@ func mustLstat(t *testing.T, path string) os.FileInfo {
 	return info
 }
 
+// isPlainTextFile 测试辅助：Lstat 后判定路径是否为纯文本普通文件（拒绝符号链接与特殊文件）。
+func isPlainTextFile(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return false
+	}
+	return isPlainTextFileWithInfo(path, info)
+}
+
 // setMaxSnapBytesForTest 临时调整符号链接快照大小上限，并在测试结束时自动恢复。
 func setMaxSnapBytesForTest(t *testing.T, limit int64) {
 	t.Helper()
@@ -222,7 +231,7 @@ func TestResolveToolBinWritableAndSymlinkRejected(t *testing.T) {
 // TestMakeBackupRootIsolatedFromDest 验证备份目录与目标目录隔离。
 func TestMakeBackupRootIsolatedFromDest(t *testing.T) {
 	dest := "/srv/app/config"
-	bak := makeBackupRoot(dest)
+	bak := makeBackupRootWithBase(dest, defaultBackupBase)
 	if strings.HasPrefix(filepath.Clean(bak), filepath.Clean(dest)+string(filepath.Separator)) {
 		t.Fatalf("backup root %q should not be nested inside destRoot %q", bak, dest)
 	}
@@ -731,7 +740,7 @@ func TestInstallFileNewAndOverwrite(t *testing.T) {
 	dstNew := filepath.Join(destDir, "usr/local/etc/nginx/nginx.conf")
 	mustWrite(t, srcNew, []byte("worker_processes auto;\n"), 0644)
 
-	if err := installFile(srcNew, dstNew, destDir, backupDir); err != nil {
+	if err := installFileWithOptions(srcNew, dstNew, destDir, backupDir, true); err != nil {
 		t.Fatalf("installFile failed for new file: %v", err)
 	}
 	if gotNew := string(mustRead(t, dstNew)); gotNew != "worker_processes auto;\n" {
@@ -744,7 +753,7 @@ func TestInstallFileNewAndOverwrite(t *testing.T) {
 	mustWrite(t, dstExisting, []byte("PermitRootLogin yes\n"), 0600)
 	mustWrite(t, srcUpdated, []byte("PermitRootLogin prohibit-password\n"), 0644)
 
-	if err := installFile(srcUpdated, dstExisting, destDir, backupDir); err != nil {
+	if err := installFileWithOptions(srcUpdated, dstExisting, destDir, backupDir, true); err != nil {
 		t.Fatalf("installFile failed for overwrite: %v", err)
 	}
 	infoExisting := mustLstat(t, dstExisting)
@@ -770,10 +779,10 @@ func TestInstallFileBackupCollisionAndSymlinkDirRejected(t *testing.T) {
 	srcFile := filepath.Join(tmpDir, "staged.conf")
 	mustWrite(t, srcFile, []byte("v2\n"), 0644)
 
-	if err := installFile(srcFile, dstFile, destDir, backupDir); err != nil {
+	if err := installFileWithOptions(srcFile, dstFile, destDir, backupDir, true); err != nil {
 		t.Fatalf("first installFile failed: %v", err)
 	}
-	if err := installFile(srcFile, dstFile, destDir, backupDir); err == nil || !strings.Contains(err.Error(), "backup already exists") {
+	if err := installFileWithOptions(srcFile, dstFile, destDir, backupDir, true); err == nil || !strings.Contains(err.Error(), "backup already exists") {
 		t.Fatalf("expected backup collision error, got: %v", err)
 	}
 
@@ -782,7 +791,7 @@ func TestInstallFileBackupCollisionAndSymlinkDirRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	escapedDst := filepath.Join(symlinkParent, "escape.conf")
-	if err := installFile(srcFile, escapedDst, destDir, backupDir); err == nil || !strings.Contains(err.Error(), "symlink directory") {
+	if err := installFileWithOptions(srcFile, escapedDst, destDir, backupDir, true); err == nil || !strings.Contains(err.Error(), "symlink directory") {
 		t.Fatalf("expected symlink directory traversal to be rejected, got: %v", err)
 	}
 }
@@ -807,7 +816,7 @@ func TestInstallFileSymlinkAndOverSymlinkDst(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := installFile(srcLink, dstLink, destDir, backupDir); err != nil {
+	if err := installFileWithOptions(srcLink, dstLink, destDir, backupDir, true); err != nil {
 		t.Fatalf("installFile failed for symlink: %v", err)
 	}
 	if gotContent := string(mustRead(t, filepath.Join(backupDir, dstLink)+".content")); gotContent != "TZif-UTC-old\n" {
@@ -825,7 +834,7 @@ func TestInstallFileSymlinkAndOverSymlinkDst(t *testing.T) {
 
 	srcFile := filepath.Join(tmpDir, "staged-default")
 	mustWrite(t, srcFile, []byte("server {\n listen 443;\n}\n"), 0644)
-	if err := installFile(srcFile, enabledLink, destDir, backupDir); err != nil {
+	if err := installFileWithOptions(srcFile, enabledLink, destDir, backupDir, true); err != nil {
 		t.Fatalf("installFile failed over symlink dst: %v", err)
 	}
 	if gotAvail := string(mustRead(t, availFile)); gotAvail != "server {\n}\n" {
@@ -849,7 +858,7 @@ func TestInstallFileStripsSpecialBitsAndRejectsChangedSrc(t *testing.T) {
 	srcFile := filepath.Join(tmpDir, "staged.conf")
 	mustWrite(t, srcFile, []byte("new\n"), 0644)
 
-	if err := installFile(srcFile, dstFile, destDir, backupDir); err != nil {
+	if err := installFileWithOptions(srcFile, dstFile, destDir, backupDir, true); err != nil {
 		t.Fatalf("installFile failed: %v", err)
 	}
 	info := mustLstat(t, dstFile)
@@ -1298,7 +1307,7 @@ func TestSymlinkComparisonAndPreview(t *testing.T) {
 
 	pager := newLinePager(false, nil)
 	out := captureStdout(t, func() {
-		printPreviewWithPager(linkA, pager)
+		printPreviewWithPagerMeta(linkA, nil, pager)
 	})
 	if !strings.Contains(out, "[Symlink] -> /etc/ssl/cert.pem") {
 		t.Fatalf("expected symlink preview output, got:\n%s", out)

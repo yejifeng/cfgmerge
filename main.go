@@ -381,11 +381,6 @@ func (s *termSession) abortWithMessage(msg string, code int) {
 	})
 }
 
-// makeBackupRoot 生成隔离的备份子目录（使用默认备份根目录 defaultBackupBase）。
-func makeBackupRoot(destRoot string) string {
-	return makeBackupRootWithBase(destRoot, defaultBackupBase)
-}
-
 // makeBackupRootWithBase 在指定的备份基目录下生成隔离的备份子目录。
 // 当 destRoot 为 "/" 时写入 <backupBase>/<ts>；当 destRoot 为非根目录时，将 destRoot 路径映射
 // 到 <backupBase>/runs/<ts>/<mapped_dest>，避免在 destRoot 内部创建备份目录污染目标树。
@@ -866,7 +861,7 @@ func collectStagedFiles(stagedDir string) ([]string, error) {
 		}
 		if d.IsDir() {
 			switch name {
-			case ".git", ".svn", ".hg", "CVS", ".DS_Store":
+			case ".git", ".svn", ".hg", "CVS":
 				return filepath.SkipDir
 			}
 			return nil
@@ -1374,15 +1369,6 @@ func readSampleAt(f *os.File, offset int64, buf []byte, stripBOM bool) bool {
 	return validateTextSample(buf[:n], stripBOM)
 }
 
-// isPlainTextFile 判断指定路径是否为合法纯文本普通文件（拒绝符号链接与特殊文件）。
-func isPlainTextFile(path string) bool {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return false
-	}
-	return isPlainTextFileWithInfo(path, info)
-}
-
 // isPlainTextFileWithInfo 复用已获取的 Lstat 元信息判断文件是否为纯文本，避免重复 Lstat。
 // 超过 fullTextCheckMax（1MB）的大文件采用步长抽样以兼顾性能与内存占用（存在极端间隙漏检的折中说明）。
 func isPlainTextFileWithInfo(path string, info fs.FileInfo) bool {
@@ -1647,11 +1633,6 @@ func printHashInfoWithMeta(label, path string, meta *fileInspectMeta) {
 	}
 }
 
-// printPreviewWithPager 在分页器中展示新增条目的内容预览、符号链接目标或二进制摘要。
-func printPreviewWithPager(path string, pager *linePager) {
-	printPreviewWithPagerMeta(path, nil, pager)
-}
-
 // newBoundedScanner 构造配置统一基准缓冲与最大单行上限的 bufio.Scanner。
 func newBoundedScanner(r io.Reader) *bufio.Scanner {
 	scanner := bufio.NewScanner(r)
@@ -1868,11 +1849,6 @@ func backupExistingEntry(dst, backupRoot string, dstLstat fs.FileInfo) (fileMode
 	meta := metaFromStatInfo(dstLstat, true)
 	fmt.Printf("  -> Original backed up to %s\n", bakPath)
 	return meta, nil
-}
-
-// installFile 以默认选项（剥离特殊权限位，遵循最小权限）安装 src 至 dst。
-func installFile(src, dst, destRoot, backupRoot string) error {
-	return installFileWithOptions(src, dst, destRoot, backupRoot, true)
 }
 
 // installSymlinkEntry 安装符号链接条目；覆盖已有目标时先在同目录创建临时符号链接再原子 Rename，
