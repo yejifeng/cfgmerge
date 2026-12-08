@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -29,7 +30,7 @@ var (
 	BuildTime = "unknown"
 )
 
-// 颜色码在检测到 stdout 为终端时才启用，管道/重定向输出不带 ANSI 转义
+// 颜色码仅在 stdout 为终端设备时启用，管道或重定向输出不带 ANSI 转义序列。
 var (
 	colorReset  string
 	colorRed    string
@@ -39,8 +40,7 @@ var (
 )
 
 func initColors() {
-	info, err := os.Stdout.Stat()
-	if err != nil || info.Mode()&os.ModeCharDevice == 0 {
+	if !isCharDevice(os.Stdout) {
 		return
 	}
 	colorReset = "\033[0m"
@@ -51,45 +51,62 @@ func initColors() {
 }
 
 const (
-	textSampleSize      = 8192
-	fullTextCheckMax    = 1024 * 1024 // <= 1MB 的文件做全量纯文本与 UTF-8 校验
-	largeTextStrideStep = 256 * 1024  // > 1MB 文件按步长抽样复核后续区段，降低尾部夹带二进制漏判风险
+	textSampleSize      = 64 * 1024   // 每次抽样读取 64KB，提升大文件局部异常检测覆盖率
+	fullTextCheckMax    = 1024 * 1024 // <= 1MB 的文件做完整字节与 UTF-8 校验
+	largeTextStrideStep = 128 * 1024  // > 1MB 按 128KB 步长抽样扫描，平衡性能与遗漏风险
 	defaultTermRows     = 24
 	defaultTermCols     = 80
+	maxInputLineLen     = 4096
+	pagerSizeRefreshRow = 16 // 每输出 16 行刷新一次终端宽高，减少高频 ioctl 开销
 )
 
-// diffBin/sdiffBin 优先使用绝对路径：本工具常以 root 运行，经 PATH 查找意味着
-// PATH 中被植入同名程序即可随 root 权限执行。仅当标准位置缺失该工具时
-// （NixOS、仅 brew 安装 diffutils 的环境）才回退按 PATH 查找。
-// 测试通过覆盖变量注入假二进制。
+// diffBin 与 sdiffBin 优先使用标准绝对路径，降低高权限运行时的 PATH 劫持面；
+// 仅当标准路径不存在时回退 PATH 查找，并对命中结果执行 Lstat 拒链、属主与权限校验。
 var (
 	diffBin  = resolveToolBin("/usr/bin/diff", "diff")
 	sdiffBin = resolveToolBin("/usr/bin/sdiff", "sdiff")
 )
 
 func resolveToolBin(absolute, name string) string {
-	if _, err := os.Stat(absolute); err == nil {
+	if info, err := os.Stat(absolute); err == nil && info.Mode().IsRegular() {
 		return absolute
 	}
-	if p, err := exec.LookPath(name); err == nil {
-		// PATH 回退本身是兼容性妥协，仍需防范 PATH 劫持：组/其他人可写的
-		// 二进制意味着同目录低权用户可替换内容，告警后拒绝使用
-		if st, serr := os.Stat(p); serr == nil && st.Mode().Perm()&0o022 != 0 {
-			fmt.Fprintf(os.Stderr, "Warning: refusing %s from PATH (%s): group/world-writable binary, possible PATH hijack\n", name, p)
+	p, err := exec.LookPath(name)
+	if err != nil {
+		return absolute
+	}
+	// 使用 Lstat 避免符号链接伪装自身权限，同时校验非组/其他可写与可信属主
+	linfo, lerr := os.Lstat(p)
+	if lerr != nil {
+		return absolute
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		fmt.Fprintf(os.Stderr, "Warning: refusing %s from PATH (%s): symlink binary not allowed\n", name, p)
+		return absolute
+	}
+	if linfo.Mode().Perm()&0o022 != 0 {
+		fmt.Fprintf(os.Stderr, "Warning: refusing %s from PATH (%s): group/world-writable binary, possible PATH hijack\n", name, p)
+		return absolute
+	}
+	if st, ok := linfo.Sys().(*syscall.Stat_t); ok {
+		euid := uint32(os.Geteuid())
+		if st.Uid != 0 && st.Uid != euid {
+			fmt.Fprintf(os.Stderr, "Warning: refusing %s from PATH (%s): untrusted owner uid %d\n", name, p, st.Uid)
 			return absolute
 		}
-		return p
 	}
-	return absolute
+	return p
 }
 
-// mergeSession 封装交互过程中尚未安装/清理的 sdiff 合并临时文件生命周期，
-// 替代包级全局变量；输入流关闭（EOF）强制退出或用户中止时清理，避免敏感配置滞留 /tmp
+// mergeSession 跟踪交互过程中尚未安装或清理的临时合并文件，确保中止、EOF 或取消时及时删除。
 type mergeSession struct {
 	pendingTmp string
 }
 
 func (m *mergeSession) set(path string) {
+	if m == nil {
+		return
+	}
 	if m.pendingTmp != "" && m.pendingTmp != path {
 		_ = os.Remove(m.pendingTmp)
 	}
@@ -97,7 +114,9 @@ func (m *mergeSession) set(path string) {
 }
 
 func (m *mergeSession) detach() {
-	m.pendingTmp = ""
+	if m != nil {
+		m.pendingTmp = ""
+	}
 }
 
 func (m *mergeSession) cleanup() {
@@ -105,6 +124,12 @@ func (m *mergeSession) cleanup() {
 		_ = os.Remove(m.pendingTmp)
 		m.pendingTmp = ""
 	}
+}
+
+func (m *mergeSession) abortWithMessage(msg string, code int) {
+	m.cleanup()
+	fmt.Println(msg)
+	os.Exit(code)
 }
 
 func makeBackupRoot(destRoot string) string {
@@ -116,29 +141,25 @@ func makeBackupRoot(destRoot string) string {
 	return filepath.Join(destRoot, "var/backups/cfgmerge", ts)
 }
 
+func isOutsideRel(rel string) bool {
+	return rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 func validateRelPath(rel string) error {
 	cleaned := filepath.Clean(rel)
-	if cleaned == "." || cleaned == ".." || filepath.IsAbs(cleaned) ||
-		strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+	if cleaned == "." || filepath.IsAbs(cleaned) || isOutsideRel(cleaned) {
 		return fmt.Errorf("invalid relative path %q: escapes staged root", rel)
 	}
 	return nil
 }
 
-// hasDangerousNameRune 检查文件名/目录名中是否存在控制字符或 Unicode 双向覆写控制字符，
-// 防止终端控制序列注入与视觉欺骗（如 U+202A..U+202E、U+2066..U+2069）。
+// hasDangerousNameRune 识别控制字符与 Unicode 双向覆写字符（U+202A..U+202E、U+2066..U+2069），
+// 防止终端转义注入与视觉顺序欺骗。
 func hasDangerousNameRune(r rune) bool {
 	if unicode.IsControl(r) {
 		return true
 	}
-	switch {
-	case r >= 0x202A && r <= 0x202E:
-		return true
-	case r >= 0x2066 && r <= 0x2069:
-		return true
-	default:
-		return false
-	}
+	return (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069)
 }
 
 func hasUnsafeFileName(name string) bool {
@@ -150,8 +171,8 @@ func hasUnsafeFileName(name string) bool {
 	return false
 }
 
-// ensureDirNoSymlink 以 baseDir 为基准，仅对 subRel 路径组件逐级创建并检查是否含符号链接；
-// baseDir 自身及更上层路径不作符号链接拦截（避免 macOS 下 /var 等外层符号链接误判）。
+// ensureDirNoSymlink 仅对相对 baseDir 的子目录逐级创建并拒绝符号链接目录遍历；
+// baseDir 自身允许外层路径存在系统符号链接（如 macOS 下的 /var）。
 func ensureDirNoSymlink(baseDir, subRel string, perm fs.FileMode) error {
 	cleanBase := filepath.Clean(baseDir)
 	info, err := os.Lstat(cleanBase)
@@ -197,13 +218,10 @@ func ensureDirNoSymlink(baseDir, subRel string, perm fs.FileMode) error {
 	return nil
 }
 
-// ensureParentDir 在 rootDir 为基准下确保 targetParent 目录存在且子组件不含符号链接；
-// 若 targetParent 不在 rootDir 内部（如直接传入外部绝对路径），则以 targetParent 自身为基准检查。
 func ensureParentDir(rootDir, targetParent string, perm fs.FileMode) error {
 	cleanRoot := filepath.Clean(rootDir)
 	cleanParent := filepath.Clean(targetParent)
-	if rel, err := filepath.Rel(cleanRoot, cleanParent); err == nil &&
-		rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	if rel, err := filepath.Rel(cleanRoot, cleanParent); err == nil && rel != "." && !isOutsideRel(rel) {
 		return ensureDirNoSymlink(cleanRoot, rel, perm)
 	}
 	return ensureDirNoSymlink(cleanParent, ".", perm)
@@ -212,16 +230,16 @@ func ensureParentDir(rootDir, targetParent string, perm fs.FileMode) error {
 func resolveBackupPath(backupRoot, dst string) (string, error) {
 	cleanRoot := filepath.Clean(backupRoot)
 	cleanedDst := filepath.Clean(dst)
-	if cleanedDst == "." || cleanedDst == ".." || strings.HasPrefix(cleanedDst, ".."+string(filepath.Separator)) {
+	if cleanedDst == "." || isOutsideRel(cleanedDst) {
 		return "", fmt.Errorf("invalid destination path for backup: %q", dst)
 	}
 	relDst := strings.TrimPrefix(cleanedDst, string(filepath.Separator))
-	if relDst == "" || relDst == "." || relDst == ".." || strings.HasPrefix(relDst, ".."+string(filepath.Separator)) {
+	if relDst == "" || relDst == "." || isOutsideRel(relDst) {
 		return "", fmt.Errorf("invalid destination path for backup: %q", dst)
 	}
 	bakPath := filepath.Join(cleanRoot, relDst)
 	relCheck, err := filepath.Rel(cleanRoot, bakPath)
-	if err != nil || relCheck == "." || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
+	if err != nil || relCheck == "." || isOutsideRel(relCheck) {
 		return "", fmt.Errorf("backup path escapes backup root: %s", bakPath)
 	}
 	return bakPath, nil
@@ -235,15 +253,23 @@ const (
 	promptAbort
 )
 
-func handleNewFilePrompt(srcFile, dstFile, destRoot, backupRoot string, session *mergeSession) promptResult {
+func runInstallAction(srcFile, dstFile, destRoot, backupRoot, verb string) {
+	if err := installFile(srcFile, dstFile, destRoot, backupRoot); err != nil {
+		fmt.Fprintf(os.Stderr, "  -> %s failed: %v\n", verb, err)
+	}
+}
+
+// runPromptLoop 统一封装交互提示循环、通用跳过/退出分支以及非法输入提示，减少各分支重复代码。
+func runPromptLoop(prompt, invalidMsg string, session *mergeSession, handleSpecific func(ans string) (promptResult, bool)) promptResult {
 	for {
-		ans := promptAction("Action: [i]nstall new file  [s]kip  [q]uit > ", session)
-		switch strings.ToLower(ans) {
-		case "i":
-			if err := installFile(srcFile, dstFile, destRoot, backupRoot); err != nil {
-				fmt.Fprintf(os.Stderr, "  -> Install failed: %v\n", err)
+		ans := promptAction(prompt, session)
+		lower := strings.ToLower(ans)
+		if handleSpecific != nil {
+			if res, handled := handleSpecific(lower); handled {
+				return res
 			}
-			return promptNextFile
+		}
+		switch lower {
 		case "s", "":
 			fmt.Println("  -> Skipped")
 			return promptNextFile
@@ -252,85 +278,93 @@ func handleNewFilePrompt(srcFile, dstFile, destRoot, backupRoot string, session 
 			fmt.Println("Aborted.")
 			return promptAbort
 		default:
-			fmt.Println("Invalid input. Please enter i, s, or q.")
+			fmt.Println(invalidMsg)
 		}
 	}
 }
 
-func handleBinaryPrompt(srcFile, dstFile, destRoot, backupRoot string, session *mergeSession) promptResult {
-	for {
-		ans := promptAction("Action: [i]nstall overwrite  [h]ash again  [s]kip  [q]uit > ", session)
-		switch strings.ToLower(ans) {
-		case "i":
-			if err := installFile(srcFile, dstFile, destRoot, backupRoot); err != nil {
-				fmt.Fprintf(os.Stderr, "  -> Update failed: %v\n", err)
+func handleNewFilePrompt(srcFile, dstFile, destRoot, backupRoot string, session *mergeSession) promptResult {
+	return runPromptLoop(
+		"Action: [i]nstall new file  [s]kip  [q]uit > ",
+		"Invalid input. Please enter i, s, or q.",
+		session,
+		func(ans string) (promptResult, bool) {
+			if ans == "i" {
+				runInstallAction(srcFile, dstFile, destRoot, backupRoot, "Install")
+				return promptNextFile, true
 			}
-			return promptNextFile
-		case "h":
-			printBinaryComparison(dstFile, srcFile)
-		case "s", "":
-			fmt.Println("  -> Skipped")
-			return promptNextFile
-		case "q":
-			session.cleanup()
-			fmt.Println("Aborted.")
-			return promptAbort
-		default:
-			fmt.Println("Invalid input. Please enter i, h, s, or q.")
-		}
-	}
+			return promptContinue, false
+		},
+	)
+}
+
+func handleBinaryPrompt(srcFile, dstFile, destRoot, backupRoot string, dstMeta, srcMeta *fileInspectMeta, session *mergeSession) promptResult {
+	return runPromptLoop(
+		"Action: [i]nstall overwrite  [h]ash again  [s]kip  [q]uit > ",
+		"Invalid input. Please enter i, h, s, or q.",
+		session,
+		func(ans string) (promptResult, bool) {
+			switch ans {
+			case "i":
+				runInstallAction(srcFile, dstFile, destRoot, backupRoot, "Update")
+				return promptNextFile, true
+			case "h":
+				// 复用已计算摘要，避免重复整文件读取，并继续停留在当前文件提示循环
+				printBinaryComparisonWithMeta(dstFile, srcFile, dstMeta, srcMeta)
+				return promptContinue, false
+			default:
+				return promptContinue, false
+			}
+		},
+	)
 }
 
 func handleTextDiffPrompt(srcFile, dstFile, destRoot, backupRoot string, dryRun bool, session *mergeSession) promptResult {
-	for {
-		ans := promptAction("Action: [i]nstall overwrite  [m]erge (sdiff)  [d]iff again  [s]kip  [q]uit > ", session)
-		switch strings.ToLower(ans) {
-		case "i":
-			if err := installFile(srcFile, dstFile, destRoot, backupRoot); err != nil {
-				fmt.Fprintf(os.Stderr, "  -> Update failed: %v\n", err)
-			}
-			return promptNextFile
-		case "m":
-			mergedTmp, ok := runSdiffMerge(dstFile, srcFile, session)
-			if ok {
-				fmt.Println("--- Merged Result Preview ---")
-				showColorDiff(dstFile, mergedTmp, !dryRun, session)
-				confirm := strings.ToLower(promptAction("Install merged file? [y/n] > ", session))
-				if confirm == "y" {
-					if err := installFile(mergedTmp, dstFile, destRoot, backupRoot); err != nil {
-						fmt.Fprintf(os.Stderr, "  -> Install failed: %v\n", err)
-						fmt.Printf("  -> Merged file kept for retry (mode 0600): %s\n", mergedTmp)
-						session.detach()
-						return promptNextFile
+	return runPromptLoop(
+		"Action: [i]nstall overwrite  [m]erge (sdiff)  [d]iff again  [s]kip  [q]uit > ",
+		"Invalid input. Please enter i, m, d, s, or q.",
+		session,
+		func(ans string) (promptResult, bool) {
+			switch ans {
+			case "i":
+				runInstallAction(srcFile, dstFile, destRoot, backupRoot, "Update")
+				return promptNextFile, true
+			case "m":
+				if mergedTmp, ok := runSdiffMerge(dstFile, srcFile, session); ok {
+					fmt.Println("--- Merged Result Preview ---")
+					showColorDiff(dstFile, mergedTmp, !dryRun, session)
+					if strings.ToLower(promptAction("Install merged file? [y/n] > ", session)) == "y" {
+						if err := installFile(mergedTmp, dstFile, destRoot, backupRoot); err != nil {
+							fmt.Fprintf(os.Stderr, "  -> Install failed: %v\n", err)
+							fmt.Printf("  -> Merged file kept for retry (mode 0600): %s\n", mergedTmp)
+							session.detach()
+							return promptNextFile, true
+						}
+						session.cleanup()
+						return promptNextFile, true
 					}
 					session.cleanup()
-					return promptNextFile
 				}
+				return promptContinue, false
+			case "d":
+				showColorDiff(dstFile, srcFile, !dryRun, session)
+				return promptContinue, false
+			default:
+				return promptContinue, false
 			}
-			if mergedTmp != "" {
-				session.cleanup()
-			}
-		case "d":
-			showColorDiff(dstFile, srcFile, !dryRun, session)
-		case "s", "":
-			fmt.Println("  -> Skipped")
-			return promptNextFile
-		case "q":
-			session.cleanup()
-			fmt.Println("Aborted.")
-			return promptAbort
-		default:
-			fmt.Println("Invalid input. Please enter i, m, d, s, or q.")
-		}
-	}
+		},
+	)
 }
 
-func main() {
-	initColors()
+func validatePathNoUnsafeRunes(label, p string) error {
+	if hasUnsafeFileName(p) {
+		return fmt.Errorf("%s path contains control or unsafe characters: %q", label, p)
+	}
+	return nil
+}
 
-	var dryRun bool
+func parseCLIArgs() (stagedDir, destRoot string, dryRun bool) {
 	var showVersion bool
-
 	flag.BoolVar(&dryRun, "dry-run", false, "Preview new and modified files without writing or backing up")
 	flag.BoolVar(&dryRun, "n", false, "Alias for --dry-run")
 	flag.BoolVar(&showVersion, "version", false, "Print version information and exit")
@@ -343,7 +377,7 @@ func main() {
 
 	if showVersion {
 		fmt.Printf("cfgmerge %s (commit: %s, built: %s)\n", Version, Commit, BuildTime)
-		return
+		os.Exit(0)
 	}
 
 	args := flag.Args()
@@ -357,14 +391,18 @@ func main() {
 		os.Exit(1)
 	}
 
-	stagedDir := filepath.Clean(args[0])
-	destRoot := "/"
+	stagedDir = filepath.Clean(args[0])
+	destRoot = "/"
 	if len(args) >= 2 {
 		destRoot = filepath.Clean(args[1])
 	}
 
-	if hasUnsafeFileName(filepath.Base(stagedDir)) {
-		fmt.Fprintf(os.Stderr, "Error: staged directory name contains control or unsafe characters: %q\n", stagedDir)
+	if err := validatePathNoUnsafeRunes("staged directory", stagedDir); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+	if err := validatePathNoUnsafeRunes("destination root", destRoot); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
 
@@ -373,17 +411,16 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Error: staged directory does not exist or is not a directory: %s\n", stagedDir)
 		os.Exit(1)
 	}
-
-	if dryRun {
-		fmt.Printf("%s[DRY-RUN mode enabled: previewing changes only, no files will be modified]%s\n", colorCyan, colorReset)
+	if destInfo, derr := os.Stat(destRoot); derr != nil || !destInfo.IsDir() {
+		fmt.Fprintf(os.Stderr, "Error: destination root does not exist or is not a directory: %s\n", destRoot)
+		os.Exit(1)
 	}
+	return stagedDir, destRoot, dryRun
+}
 
-	backupRoot := makeBackupRoot(destRoot)
-	session := &mergeSession{}
-	defer session.cleanup()
-
+func collectStagedFiles(stagedDir string) ([]string, error) {
 	var relPaths []string
-	err = filepath.WalkDir(stagedDir, func(path string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(stagedDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -417,11 +454,115 @@ func main() {
 		return nil
 	})
 	if err != nil {
+		return nil, err
+	}
+	sort.Strings(relPaths)
+	return relPaths, nil
+}
+
+// fileInspectMeta 缓存单次条目检查中的纯文本判定与 SHA-256 摘要，避免重复读取文件。
+type fileInspectMeta struct {
+	info      fs.FileInfo
+	isText    bool
+	sha256Hex string
+	sha256Err error
+	hasHash   bool
+}
+
+func (m *fileInspectMeta) ensureSHA256(path string) (string, error) {
+	if m.hasHash {
+		return m.sha256Hex, m.sha256Err
+	}
+	m.sha256Hex, m.sha256Err = sha256File(path)
+	m.hasHash = true
+	return m.sha256Hex, m.sha256Err
+}
+
+func processEntry(rel, stagedDir, destRoot, backupRoot string, dryRun bool, session *mergeSession) (changed bool, abort bool) {
+	srcFile := filepath.Join(stagedDir, rel)
+	dstFile := filepath.Join(destRoot, rel)
+
+	dstLstat, err := os.Lstat(dstFile)
+	if os.IsNotExist(err) {
+		pager := newLinePager(!dryRun, session)
+		pager.Println("==================================================================")
+		pager.Println(fmt.Sprintf("%s[NEW FILE]%s %s", colorGreen, colorReset, dstFile))
+		pager.Println("------------------------------------------------------------------")
+		printPreviewWithPager(srcFile, pager)
+		pager.Flush()
+		fmt.Println("------------------------------------------------------------------")
+
+		if dryRun {
+			fmt.Printf("%s[DRY-RUN] Would install new file -> %s%s\n", colorCyan, dstFile, colorReset)
+			return true, false
+		}
+		return true, handleNewFilePrompt(srcFile, dstFile, destRoot, backupRoot, session) == promptAbort
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error inspecting destination (%s): %v\n", dstFile, err)
+		return false, false
+	}
+
+	srcLstat, srcErr := os.Lstat(srcFile)
+	if srcErr != nil {
+		fmt.Fprintf(os.Stderr, "Error inspecting source (%s): %v\n", srcFile, srcErr)
+		return false, false
+	}
+
+	srcMeta := &fileInspectMeta{info: srcLstat, isText: isPlainTextFile(srcFile)}
+	dstMeta := &fileInspectMeta{info: dstLstat, isText: isPlainTextFile(dstFile)}
+	if isSameContentWithMeta(srcFile, dstFile, srcMeta, dstMeta) {
+		return false, false
+	}
+
+	isBinary := !srcMeta.isText || !dstMeta.isText
+	fmt.Println("==================================================================")
+	if isBinary {
+		fmt.Printf("%s[BINARY DIFF DETECTED]%s %s\n", colorYellow, colorReset, dstFile)
+		fmt.Println("------------------------------------------------------------------")
+		printBinaryComparisonWithMeta(dstFile, srcFile, dstMeta, srcMeta)
+		fmt.Println("------------------------------------------------------------------")
+
+		if dryRun {
+			fmt.Printf("%s[DRY-RUN] Binary SHA256 differs; pending overwrite -> %s%s\n", colorCyan, dstFile, colorReset)
+			return true, false
+		}
+		return true, handleBinaryPrompt(srcFile, dstFile, destRoot, backupRoot, dstMeta, srcMeta, session) == promptAbort
+	}
+
+	pager := newLinePager(!dryRun, session)
+	pager.Println("==================================================================")
+	pager.Println(fmt.Sprintf("%s[DIFF DETECTED]%s %s", colorYellow, colorReset, dstFile))
+	pager.Println("------------------------------------------------------------------")
+	showColorDiffWithPager(dstFile, srcFile, pager)
+	pager.Flush()
+	fmt.Println("------------------------------------------------------------------")
+
+	if dryRun {
+		fmt.Printf("%s[DRY-RUN] Content differs; pending merge or overwrite -> %s%s\n", colorCyan, dstFile, colorReset)
+		return true, false
+	}
+	return true, handleTextDiffPrompt(srcFile, dstFile, destRoot, backupRoot, dryRun, session) == promptAbort
+}
+
+func main() {
+	initColors()
+	stagedDir, destRoot, dryRun := parseCLIArgs()
+
+	if dryRun {
+		fmt.Printf("%s[DRY-RUN mode enabled: previewing changes only, no files will be modified]%s\n", colorCyan, colorReset)
+	}
+
+	backupRoot := makeBackupRoot(destRoot)
+	session := &mergeSession{}
+	defer session.cleanup()
+
+	relPaths, err := collectStagedFiles(stagedDir)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error walking staged directory: %v\n", err)
 		os.Exit(1)
 	}
 
-	sort.Strings(relPaths)
 	total := len(relPaths)
 	if total == 0 {
 		fmt.Println("No files found in staged directory.")
@@ -429,78 +570,12 @@ func main() {
 	}
 
 	changed := 0
-
 	for _, rel := range relPaths {
-		srcFile := filepath.Join(stagedDir, rel)
-		dstFile := filepath.Join(destRoot, rel)
-
-		dstLstat, err := os.Lstat(dstFile)
-
-		if os.IsNotExist(err) {
+		didChange, abort := processEntry(rel, stagedDir, destRoot, backupRoot, dryRun, session)
+		if didChange {
 			changed++
-			pager := newLinePager(!dryRun, session)
-			pager.Println("==================================================================")
-			pager.Println(fmt.Sprintf("%s[NEW FILE]%s %s", colorGreen, colorReset, dstFile))
-			pager.Println("------------------------------------------------------------------")
-			printPreviewWithPager(srcFile, pager)
-			pager.Flush()
-			fmt.Println("------------------------------------------------------------------")
-
-			if dryRun {
-				fmt.Printf("%s[DRY-RUN] Would install new file -> %s%s\n", colorCyan, dstFile, colorReset)
-				continue
-			}
-
-			if res := handleNewFilePrompt(srcFile, dstFile, destRoot, backupRoot, session); res == promptAbort {
-				return
-			}
-			continue
-		} else if err != nil {
-			fmt.Fprintf(os.Stderr, "Error inspecting destination (%s): %v\n", dstFile, err)
-			continue
 		}
-
-		if isSameContent(srcFile, dstFile, dstLstat) {
-			continue
-		}
-
-		isBinary := !isPlainTextFile(srcFile) || !isPlainTextFile(dstFile)
-
-		changed++
-		fmt.Println("==================================================================")
-		if isBinary {
-			fmt.Printf("%s[BINARY DIFF DETECTED]%s %s\n", colorYellow, colorReset, dstFile)
-			fmt.Println("------------------------------------------------------------------")
-			printBinaryComparison(dstFile, srcFile)
-			fmt.Println("------------------------------------------------------------------")
-
-			if dryRun {
-				fmt.Printf("%s[DRY-RUN] Binary SHA256 differs; pending overwrite -> %s%s\n", colorCyan, dstFile, colorReset)
-				continue
-			}
-
-			if res := handleBinaryPrompt(srcFile, dstFile, destRoot, backupRoot, session); res == promptAbort {
-				return
-			}
-			continue
-		}
-
-		{
-			pager := newLinePager(!dryRun, session)
-			pager.Println("==================================================================")
-			pager.Println(fmt.Sprintf("%s[DIFF DETECTED]%s %s", colorYellow, colorReset, dstFile))
-			pager.Println("------------------------------------------------------------------")
-			showColorDiffWithPager(dstFile, srcFile, pager)
-			pager.Flush()
-			fmt.Println("------------------------------------------------------------------")
-		}
-
-		if dryRun {
-			fmt.Printf("%s[DRY-RUN] Content differs; pending merge or overwrite -> %s%s\n", colorCyan, dstFile, colorReset)
-			continue
-		}
-
-		if res := handleTextDiffPrompt(srcFile, dstFile, destRoot, backupRoot, dryRun, session); res == promptAbort {
+		if abort {
 			return
 		}
 	}
@@ -514,10 +589,6 @@ func main() {
 		fmt.Printf("Done: scanned %d file(s), found %d change(s).\n", total, changed)
 	}
 }
-
-// ============================================================================
-// 分屏输出（按空格显示下一屏，自适应终端宽度折行，无回滚、无上一页）
-// ============================================================================
 
 type winsize struct {
 	Row    uint16
@@ -551,21 +622,17 @@ func getTerminalSize() (rows int, cols int) {
 	return rows, cols
 }
 
-func getTerminalRows() int {
-	rows, _ := getTerminalSize()
-	return rows
-}
-
+// Linux 下 termios ioctl 编号为 TCGETS(0x5401) / TCSETS(0x5402)，BSD/macOS 使用 syscall.TIOCGETA / TIOCSETA。
 func termiosIoctlGet() uintptr {
 	if runtime.GOOS == "linux" {
-		return 0x5401 // TCGETS
+		return 0x5401
 	}
 	return syscall.TIOCGETA
 }
 
 func termiosIoctlSet() uintptr {
 	if runtime.GOOS == "linux" {
-		return 0x5402 // TCSETS
+		return 0x5402
 	}
 	return syscall.TIOCSETA
 }
@@ -631,46 +698,50 @@ func lineRows(s string, width int) int {
 	return (col + width - 1) / width
 }
 
+func restoreTermios(fd uintptr, orig *syscall.Termios) {
+	_, _, _ = syscall.Syscall6(syscall.SYS_IOCTL, fd, termiosIoctlSet(), uintptr(unsafe.Pointer(orig)), 0, 0, 0)
+}
+
 func waitForSpace(session *mergeSession) bool {
 	fd := os.Stdin.Fd()
 	var orig syscall.Termios
-	if _, _, errno := syscall.Syscall6(syscall.SYS_IOCTL, fd, termiosIoctlGet(), uintptr(unsafe.Pointer(&orig)), 0, 0, 0); errno != 0 {
-		var b [1]byte
-		for {
-			n, err := os.Stdin.Read(b[:])
-			if err != nil {
-				session.cleanup()
-				fmt.Println("\nInput stream closed (EOF), aborting.")
-				os.Exit(1)
-			}
-			if n > 0 {
-				switch b[0] {
-				case ' ':
-					return false
-				case 'q', 'Q':
-					return true
-				}
-			}
-		}
-	}
+	_, _, errno := syscall.Syscall6(syscall.SYS_IOCTL, fd, termiosIoctlGet(), uintptr(unsafe.Pointer(&orig)), 0, 0, 0)
+	hasTermios := errno == 0
+	if hasTermios {
+		raw := orig
+		raw.Lflag &^= syscall.ECHO | syscall.ICANON
+		raw.Cc[syscall.VMIN] = 1
+		raw.Cc[syscall.VTIME] = 0
+		restoreTermios(fd, &raw)
 
-	raw := orig
-	raw.Lflag &^= syscall.ECHO | syscall.ICANON
-	raw.Cc[syscall.VMIN] = 1
-	raw.Cc[syscall.VTIME] = 0
-	_, _, _ = syscall.Syscall6(syscall.SYS_IOCTL, fd, termiosIoctlSet(), uintptr(unsafe.Pointer(&raw)), 0, 0, 0)
-	defer func() {
-		_, _, _ = syscall.Syscall6(syscall.SYS_IOCTL, fd, termiosIoctlSet(), uintptr(unsafe.Pointer(&orig)), 0, 0, 0)
-	}()
+		// 注册信号监听，确保 SIGTERM/SIGINT 终止时也能恢复终端属性与清理临时文件
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		stopSig := make(chan struct{})
+		go func() {
+			select {
+			case <-sigCh:
+				restoreTermios(fd, &orig)
+				session.cleanup()
+				os.Exit(1)
+			case <-stopSig:
+			}
+		}()
+		defer func() {
+			close(stopSig)
+			signal.Stop(sigCh)
+			restoreTermios(fd, &orig)
+		}()
+	}
 
 	var buf [1]byte
 	for {
 		n, err := os.Stdin.Read(buf[:])
 		if err != nil {
-			_, _, _ = syscall.Syscall6(syscall.SYS_IOCTL, fd, termiosIoctlSet(), uintptr(unsafe.Pointer(&orig)), 0, 0, 0)
-			session.cleanup()
-			fmt.Println("\nInput stream closed (EOF), aborting.")
-			os.Exit(1)
+			if hasTermios {
+				restoreTermios(fd, &orig)
+			}
+			session.abortWithMessage("\nInput stream closed (EOF), aborting.", 1)
 		}
 		if n == 0 {
 			continue
@@ -681,10 +752,10 @@ func waitForSpace(session *mergeSession) bool {
 		case 'q', 'Q':
 			return true
 		case 0x03, 0x04:
-			_, _, _ = syscall.Syscall6(syscall.SYS_IOCTL, fd, termiosIoctlSet(), uintptr(unsafe.Pointer(&orig)), 0, 0, 0)
-			session.cleanup()
-			fmt.Println("\nAborted.")
-			os.Exit(1)
+			if hasTermios {
+				restoreTermios(fd, &orig)
+			}
+			session.abortWithMessage("\nAborted.", 1)
 		}
 	}
 }
@@ -693,23 +764,38 @@ type linePager struct {
 	enabled    bool
 	skipped    bool
 	linesShown int
+	rows       int
+	cols       int
+	sinceCheck int
 	pending    string
 	hasPending bool
 	session    *mergeSession
 }
 
 func newLinePager(enable bool, session *mergeSession) *linePager {
+	r, c := getTerminalSize()
 	return &linePager{
 		enabled: enable && isCharDevice(os.Stdout) && isCharDevice(os.Stdin),
+		rows:    r,
+		cols:    c,
 		session: session,
 	}
+}
+
+func (p *linePager) currentSize() (int, int) {
+	if p.sinceCheck == 0 || p.sinceCheck >= pagerSizeRefreshRow {
+		p.rows, p.cols = getTerminalSize()
+		p.sinceCheck = 0
+	}
+	p.sinceCheck++
+	return p.rows, p.cols
 }
 
 func (p *linePager) emitLine(line string) {
 	if p.skipped {
 		return
 	}
-	rows, cols := getTerminalSize()
+	rows, cols := p.currentSize()
 	pageSize := rows - 1
 	if pageSize < 5 {
 		pageSize = 5
@@ -720,6 +806,7 @@ func (p *linePager) emitLine(line string) {
 		quitPreview := waitForSpace(p.session)
 		fmt.Print("\r\033[K")
 		p.linesShown = 0
+		p.sinceCheck = 0 // 翻页后立即刷新一次最新窗口尺寸
 		if quitPreview {
 			p.skipped = true
 			return
@@ -753,8 +840,6 @@ func (p *linePager) Flush() {
 	p.hasPending = false
 }
 
-const maxInputLineLen = 4096
-
 func readInputLine() (string, bool) {
 	var line []byte
 	buf := make([]byte, 1)
@@ -781,13 +866,12 @@ func promptAction(prompt string, session *mergeSession) string {
 	fmt.Print(prompt)
 	ans, ok := readInputLine()
 	if !ok {
-		session.cleanup()
-		fmt.Println("\nInput stream closed (EOF), aborting.")
-		os.Exit(1)
+		session.abortWithMessage("\nInput stream closed (EOF), aborting.", 1)
 	}
 	return ans
 }
 
+// validateTextSample 校验文本样本：拒绝 NUL 字节与异常控制字符，并对尾部被截断的多字节 UTF-8 回退后校验。
 func validateTextSample(sample []byte, stripBOM bool) bool {
 	s := sample
 	if stripBOM && bytes.HasPrefix(s, []byte{0xEF, 0xBB, 0xBF}) {
@@ -809,6 +893,19 @@ func validateTextSample(sample []byte, stripBOM bool) bool {
 		return false
 	}
 	return !hasAbnormalControlChars(checkSlice)
+}
+
+func readSampleAt(f *os.File, offset int64, buf []byte, stripBOM bool) bool {
+	if offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			return false
+		}
+	}
+	n, err := io.ReadFull(f, buf)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return false
+	}
+	return validateTextSample(buf[:n], stripBOM)
 }
 
 func isPlainTextFile(path string) bool {
@@ -834,43 +931,20 @@ func isPlainTextFile(path string) bool {
 		return validateTextSample(data, true)
 	}
 
-	headBuf := make([]byte, textSampleSize)
-	n, err := io.ReadFull(f, headBuf)
-	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+	buf := make([]byte, textSampleSize)
+	if !readSampleAt(f, 0, buf, true) {
 		return false
 	}
-	if !validateTextSample(headBuf[:n], true) {
-		return false
-	}
-
-	sampleBuf := make([]byte, textSampleSize)
 	for offset := int64(largeTextStrideStep); offset < info.Size(); offset += int64(largeTextStrideStep) {
-		if _, err := f.Seek(offset, io.SeekStart); err != nil {
-			return false
-		}
-		sn, serr := io.ReadFull(f, sampleBuf)
-		if serr != nil && serr != io.EOF && serr != io.ErrUnexpectedEOF {
-			return false
-		}
-		if !validateTextSample(sampleBuf[:sn], false) {
+		if !readSampleAt(f, offset, buf, false) {
 			return false
 		}
 	}
-
-	tailOffset := info.Size() - int64(textSampleSize)
-	if tailOffset > int64(textSampleSize) {
-		if _, err := f.Seek(tailOffset, io.SeekStart); err != nil {
-			return false
-		}
-		tn, terr := io.ReadFull(f, sampleBuf)
-		if terr != nil && terr != io.EOF && terr != io.ErrUnexpectedEOF {
-			return false
-		}
-		if !validateTextSample(sampleBuf[:tn], false) {
+	if tailOffset := info.Size() - int64(textSampleSize); tailOffset > int64(textSampleSize) {
+		if !readSampleAt(f, tailOffset, buf, false) {
 			return false
 		}
 	}
-
 	return true
 }
 
@@ -912,24 +986,31 @@ func hasAbnormalControlChars(data []byte) bool {
 	return false
 }
 
+// specialBits 统一提取 setuid / setgid / sticky 特殊权限位，避免 permBits 与 modeOctal 重复映射。
+func specialBits(m fs.FileMode) fs.FileMode {
+	return m & (os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
+}
+
 func permBits(m fs.FileMode) fs.FileMode {
-	return m.Perm() | m&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky)
+	return m.Perm() | specialBits(m)
 }
 
 func modeOctal(m fs.FileMode) string {
 	bits := uint32(m.Perm())
-	if m&os.ModeSetuid != 0 {
+	sp := specialBits(m)
+	if sp&os.ModeSetuid != 0 {
 		bits |= 0o4000
 	}
-	if m&os.ModeSetgid != 0 {
+	if sp&os.ModeSetgid != 0 {
 		bits |= 0o2000
 	}
-	if m&os.ModeSticky != 0 {
+	if sp&os.ModeSticky != 0 {
 		bits |= 0o1000
 	}
 	return fmt.Sprintf("%04o", bits)
 }
 
+// openRegularFile 使用 O_NONBLOCK 打开文件并核验 f.Stat() 为普通文件，防止 FIFO/设备节点阻塞读取。
 func openRegularFile(path string) (*os.File, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
@@ -961,14 +1042,20 @@ func sha256File(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func printBinaryComparison(dstFile, srcFile string) {
-	printHashInfo("Destination", dstFile)
-	printHashInfo("Staged     ", srcFile)
+func printBinaryComparisonWithMeta(dstFile, srcFile string, dstMeta, srcMeta *fileInspectMeta) {
+	printHashInfoWithMeta("Destination", dstFile, dstMeta)
+	printHashInfoWithMeta("Staged     ", srcFile, srcMeta)
 }
 
-func printHashInfo(label, path string) {
+func printHashInfoWithMeta(label, path string, meta *fileInspectMeta) {
 	fmt.Printf("%s (%s):\n", label, path)
-	info, err := os.Lstat(path)
+	var info fs.FileInfo
+	var err error
+	if meta != nil && meta.info != nil {
+		info, err = meta.info, nil
+	} else {
+		info, err = os.Lstat(path)
+	}
 	if err != nil {
 		fmt.Printf("  error  : %v\n", err)
 		return
@@ -993,17 +1080,19 @@ func printHashInfo(label, path string) {
 		return
 	}
 	fmt.Printf("  size   : %d\n", info.Size())
-	if sum, herr := sha256File(path); herr != nil {
+
+	var sum string
+	var herr error
+	if meta != nil {
+		sum, herr = meta.ensureSHA256(path)
+	} else {
+		sum, herr = sha256File(path)
+	}
+	if herr != nil {
 		fmt.Printf("  sha256 : error (%v)\n", herr)
 	} else {
 		fmt.Printf("  sha256 : %s\n", sum)
 	}
-}
-
-func printPreview(path string, enablePager bool) {
-	pager := newLinePager(enablePager, nil)
-	printPreviewWithPager(path, pager)
-	pager.Flush()
 }
 
 func printPreviewWithPager(path string, pager *linePager) {
@@ -1057,42 +1146,27 @@ func printPreviewWithPager(path string, pager *linePager) {
 	}
 }
 
-func isSameContent(src, dst string, dstLstat fs.FileInfo) bool {
-	srcLstat, err := os.Lstat(src)
-	if err != nil {
-		return false
-	}
+func isSameContentWithMeta(src, dst string, srcMeta, dstMeta *fileInspectMeta) bool {
+	srcLstat, dstLstat := srcMeta.info, dstMeta.info
 	if srcLstat.Mode()&os.ModeSymlink != 0 || dstLstat.Mode()&os.ModeSymlink != 0 {
 		if srcLstat.Mode()&os.ModeSymlink == 0 || dstLstat.Mode()&os.ModeSymlink == 0 {
 			return false
 		}
 		t1, err1 := os.Readlink(src)
 		t2, err2 := os.Readlink(dst)
-		if err1 != nil || err2 != nil {
-			return false
-		}
-		return t1 == t2
+		return err1 == nil && err2 == nil && t1 == t2
 	}
 
-	if !srcLstat.Mode().IsRegular() || !dstLstat.Mode().IsRegular() {
+	if !srcLstat.Mode().IsRegular() || !dstLstat.Mode().IsRegular() || srcLstat.Size() != dstLstat.Size() {
 		return false
 	}
 
-	if !isPlainTextFile(src) || !isPlainTextFile(dst) {
-		if srcLstat.Size() != dstLstat.Size() {
-			return false
-		}
-		srcHash, err1 := sha256File(src)
-		dstHash, err2 := sha256File(dst)
-		if err1 != nil || err2 != nil {
-			return false
-		}
-		return srcHash == dstHash
+	if !srcMeta.isText || !dstMeta.isText {
+		srcHash, err1 := srcMeta.ensureSHA256(src)
+		dstHash, err2 := dstMeta.ensureSHA256(dst)
+		return err1 == nil && err2 == nil && srcHash == dstHash
 	}
 
-	if srcLstat.Size() != dstLstat.Size() {
-		return false
-	}
 	f1, err := openRegularFile(src)
 	if err != nil {
 		return false
@@ -1165,6 +1239,7 @@ func showColorDiffWithPager(oldFile, newFile string, pager *linePager) {
 			fmt.Fprintf(os.Stderr, "Error draining diff output: %v\n", err)
 		}
 	}
+	// diff 在检测到差异时通常返回退出码 1，属于正常“有差异”而非失败
 	if err := cmd.Wait(); err != nil {
 		if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 1 {
 			fmt.Fprintf(os.Stderr, "Error running diff (%s vs %s): %v\n", sanitizeText(oldFile), sanitizeText(newFile), err)
@@ -1187,9 +1262,7 @@ func runSdiffMerge(oldFile, newFile string, session *mergeSession) (string, bool
 	}
 	tmpPath := tmpFile.Name()
 	tmpFile.Close()
-	if session != nil {
-		session.set(tmpPath)
-	}
+	session.set(tmpPath)
 
 	fmt.Println("Hint: sdiff side-by-side merge (l=keep left server file, r=use right staged file, eb=edit both)")
 	cmd := exec.Command(sdiffBin, "-o", tmpPath, "--", oldFile, newFile)
@@ -1199,16 +1272,38 @@ func runSdiffMerge(oldFile, newFile string, session *mergeSession) (string, bool
 	if err := cmd.Run(); err != nil {
 		if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 1 {
 			fmt.Fprintf(os.Stderr, "  -> sdiff merge failed: %v\n", err)
-			if session != nil {
-				session.cleanup()
-			} else {
-				_ = os.Remove(tmpPath)
-			}
+			session.cleanup()
 			return "", false
 		}
 	}
 
 	return tmpPath, true
+}
+
+func backupExistingEntry(dst, backupRoot string, dstLstat fs.FileInfo) (uid int, gid int, mode fs.FileMode, hasRegularMeta bool, err error) {
+	bakPath, berr := resolveBackupPath(backupRoot, dst)
+	if berr != nil {
+		return 0, 0, 0, false, berr
+	}
+	if err := ensureParentDir(backupRoot, filepath.Dir(bakPath), 0700); err != nil {
+		return 0, 0, 0, false, err
+	}
+	if _, err := os.Lstat(bakPath); err == nil {
+		return 0, 0, 0, false, fmt.Errorf("backup already exists, refusing to overwrite: %s", bakPath)
+	}
+	if err := copyEntry(dst, bakPath, dstLstat); err != nil {
+		return 0, 0, 0, false, fmt.Errorf("backup failed: %w", err)
+	}
+	if dstLstat.Mode().IsRegular() {
+		if stat, ok := dstLstat.Sys().(*syscall.Stat_t); ok {
+			uid = int(stat.Uid)
+			gid = int(stat.Gid)
+			mode = permBits(dstLstat.Mode())
+			hasRegularMeta = true
+		}
+	}
+	fmt.Printf("  -> Original backed up to %s\n", bakPath)
+	return uid, gid, mode, hasRegularMeta, nil
 }
 
 func installFile(src, dst, destRoot, backupRoot string) error {
@@ -1227,31 +1322,11 @@ func installFile(src, dst, destRoot, backupRoot string) error {
 	var origUID, origGID int
 	var origMode fs.FileMode
 	hasOrigMeta := false
-
 	if exists {
-		bakPath, berr := resolveBackupPath(backupRoot, dst)
-		if berr != nil {
-			return berr
-		}
-		if err := ensureParentDir(backupRoot, filepath.Dir(bakPath), 0700); err != nil {
+		origUID, origGID, origMode, hasOrigMeta, err = backupExistingEntry(dst, backupRoot, dstLstat)
+		if err != nil {
 			return err
 		}
-		if _, err := os.Lstat(bakPath); err == nil {
-			return fmt.Errorf("backup already exists, refusing to overwrite: %s", bakPath)
-		}
-		if err := copyEntry(dst, bakPath, dstLstat); err != nil {
-			return fmt.Errorf("backup failed: %w", err)
-		}
-
-		if dstLstat.Mode().IsRegular() {
-			if stat, ok := dstLstat.Sys().(*syscall.Stat_t); ok {
-				origUID = int(stat.Uid)
-				origGID = int(stat.Gid)
-				origMode = permBits(dstLstat.Mode())
-				hasOrigMeta = true
-			}
-		}
-		fmt.Printf("  -> Original backed up to %s\n", bakPath)
 	}
 
 	if srcLstat.Mode()&os.ModeSymlink != 0 {
@@ -1259,6 +1334,7 @@ func installFile(src, dst, destRoot, backupRoot string) error {
 		if err != nil {
 			return fmt.Errorf("read staged symlink: %w", err)
 		}
+		// 覆盖已有符号链接时先建临时符号链接再 Rename，避免直接 os.Symlink 报 EEXIST 或写穿目标
 		if exists {
 			tmpLinkPath, terr := createTempSymlink(filepath.Dir(dst), target)
 			if terr != nil {
@@ -1327,6 +1403,38 @@ func createTempSymlink(dir, target string) (string, error) {
 	return "", fmt.Errorf("cannot create temp symlink in %s after 10 attempts", dir)
 }
 
+// snapshotSymlinkTarget 以独占创建（O_CREATE|O_EXCL）写入符号链接目标内容快照，避免检查与创建之间的竞态。
+func snapshotSymlinkTarget(src, snapPath string) error {
+	in, err := openRegularFile(src)
+	if err != nil {
+		return nil
+	}
+	defer in.Close()
+
+	finfo, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	out, err := os.OpenFile(snapPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return fmt.Errorf("create snapshot %s: %w", snapPath, err)
+	}
+	if err := out.Chmod(finfo.Mode().Perm()); err != nil {
+		_ = out.Close()
+		_ = os.Remove(snapPath)
+		return fmt.Errorf("set snapshot mode on %s: %w", snapPath, err)
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(snapPath)
+		return fmt.Errorf("write snapshot %s: %w", snapPath, err)
+	}
+	if err := out.Close(); err != nil {
+		return fmt.Errorf("close snapshot %s: %w", snapPath, err)
+	}
+	return nil
+}
+
 func copyEntry(src, dst string, info fs.FileInfo) error {
 	if info.Mode()&os.ModeSymlink != 0 {
 		target, err := os.Readlink(src)
@@ -1336,36 +1444,8 @@ func copyEntry(src, dst string, info fs.FileInfo) error {
 		if err := os.Symlink(target, dst); err != nil {
 			return err
 		}
-		in, err := openRegularFile(src)
-		if err != nil {
-			return nil
-		}
-		defer in.Close()
-		finfo, err := in.Stat()
-		if err != nil {
-			return nil
-		}
-		snapPath := dst + ".content"
-		if _, err := os.Lstat(snapPath); err == nil {
-			fmt.Fprintf(os.Stderr, "  -> Warning: snapshot path already exists, skipping: %s\n", snapPath)
-			return nil
-		}
-		out, err := os.OpenFile(snapPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "  -> Warning: failed to snapshot symlink target content: %v\n", err)
-			return nil
-		}
-		if err := out.Chmod(finfo.Mode().Perm()); err != nil {
-			fmt.Fprintf(os.Stderr, "  -> Warning: failed to set snapshot permission: %v\n", err)
-		}
-		if _, err := io.Copy(out, in); err != nil {
-			out.Close()
-			_ = os.Remove(snapPath)
-			fmt.Fprintf(os.Stderr, "  -> Warning: failed to snapshot symlink target content: %v\n", err)
-			return nil
-		}
-		if err := out.Close(); err != nil {
-			fmt.Fprintf(os.Stderr, "  -> Warning: failed to snapshot symlink target content: %v\n", err)
+		if err := snapshotSymlinkTarget(src, dst+".content"); err != nil {
+			fmt.Fprintf(os.Stderr, "  -> Warning: symlink target snapshot failed: %v\n", err)
 		}
 		return nil
 	}
@@ -1385,6 +1465,7 @@ func copyEntry(src, dst string, info fs.FileInfo) error {
 	return nil
 }
 
+// copyRegularFile 先在目标同目录写入临时文件并 fsync，最后 Rename 原子替换，防止半写文件暴露。
 func copyRegularFile(src, dst string, mode fs.FileMode, expectSrc os.FileInfo) error {
 	in, err := openRegularFile(src)
 	if err != nil {
@@ -1399,7 +1480,7 @@ func copyRegularFile(src, dst string, mode fs.FileMode, expectSrc os.FileInfo) e
 		}
 		st1, ok1 := finfo.Sys().(*syscall.Stat_t)
 		st2, ok2 := expectSrc.Sys().(*syscall.Stat_t)
-		if ok1 && ok2 && (st1.Dev != st2.Dev || st1.Ino != st2.Ino || finfo.Size() != expectSrc.Size()) {
+		if ok1 && ok2 && (st1.Dev != st2.Dev || st1.Ino != st2.Ino || finfo.Size() != expectSrc.Size() || !finfo.ModTime().Equal(expectSrc.ModTime())) {
 			return fmt.Errorf("%s: changed during operation, refusing to copy", src)
 		}
 	}
