@@ -1,0 +1,95 @@
+version: '3'
+
+vars:
+  BINARY: cfgmerge
+  DIST_DIR: dist
+  VERSION:
+    sh: git describe --tags --always --dirty 2>/dev/null || echo "dev"
+  COMMIT:
+    sh: git rev-parse --short HEAD 2>/dev/null || echo "none"
+  BUILD_TIME:
+    sh: date -u +"%Y-%m-%dT%H:%M:%SZ"
+  LDFLAGS: >-
+    -s -w
+    -X main.Version={{.VERSION}}
+    -X main.Commit={{.COMMIT}}
+    -X main.BuildTime={{.BUILD_TIME}}
+
+tasks:
+  default:
+    desc: "List all available tasks"
+    cmds:
+      - task --list
+
+  fmt:
+    desc: "Format Go source code"
+    cmds:
+      - gofmt -s -w .
+
+  lint:
+    desc: "Run static analysis and linters"
+    cmds:
+      - go vet ./...
+      - cmd: |
+          if command -v golangci-lint >/dev/null 2>&1; then
+            golangci-lint run ./...
+          else
+            echo "⚠️ golangci-lint not found, skipping (only 'go vet' was executed)"
+          fi
+        silent: true
+
+  test:
+    desc: "Run unit and integration tests"
+    cmds:
+      - go test -v ./...
+
+  build:
+    desc: "Build binary for the current host platform"
+    cmds:
+      - mkdir -p {{.DIST_DIR}}
+      - CGO_ENABLED=0 go build -ldflags="{{.LDFLAGS}}" -o {{.DIST_DIR}}/{{.BINARY}} .
+
+  release:
+    desc: "Cross-compile static binaries for FreeBSD / Linux / macOS (6 targets) and generate checksums"
+    deps: [lint, test]
+    cmds:
+      - rm -rf {{.DIST_DIR}}
+      - mkdir -p {{.DIST_DIR}}
+      - task: build-matrix
+      - cmd: |
+          cd {{.DIST_DIR}} && (sha256sum {{.BINARY}}-* 2>/dev/null || shasum -a 256 {{.BINARY}}-*) > SHA256SUMS
+        silent: true
+      - cmd: echo "✅ Build complete. Artifacts are located in {{.DIST_DIR}}/"
+        silent: true
+
+  build-matrix:
+    internal: true
+    silent: true
+    cmds:
+      - |
+        for os in freebsd linux darwin; do
+          for arch in amd64 arm64; do
+            echo "Building {{.BINARY}}-${os}-${arch}..."
+            GOOS=${os} GOARCH=${arch} CGO_ENABLED=0 go build -ldflags="{{.LDFLAGS}}" -o {{.DIST_DIR}}/{{.BINARY}}-${os}-${arch} .
+          done
+        done
+
+  deploy:
+    desc: "Build FreeBSD amd64 binary and deploy to the specified server (Usage: task deploy HOST=root@server1)"
+    vars:
+      HOST: '{{.HOST | default ""}}'
+    preconditions:
+      - sh: '[ -n "{{.HOST}}" ]'
+        msg: "Please specify the target server, e.g., task deploy HOST=root@server1"
+    cmds:
+      - mkdir -p {{.DIST_DIR}}
+      - GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="{{.LDFLAGS}}" -o {{.DIST_DIR}}/{{.BINARY}}-freebsd-amd64 .
+      - scp {{.DIST_DIR}}/{{.BINARY}}-freebsd-amd64 {{.HOST}}:/usr/local/sbin/{{.BINARY}}
+      - ssh {{.HOST}} "chmod +x /usr/local/sbin/{{.BINARY}}"
+      - cmd: echo "✅ Deployed to {{.HOST}}:/usr/local/sbin/{{.BINARY}}"
+        silent: true
+
+  clean:
+    desc: "Clean build output directory"
+    cmds:
+      - rm -rf {{.DIST_DIR}}
