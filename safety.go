@@ -305,6 +305,28 @@ func ensureParentDir(rootDir, targetParent string, perm fs.FileMode) error {
 	return ensureDirNoSymlink(cleanParent, ".", perm, true)
 }
 
+// reverifyParentDir 是 ensureParentDir 的只读镜像：写盘前对目标父目录再次执行逐组件检查，
+// 不创建任何组件。初始校验到实际写盘之间可能隔着备份等耗时 I/O，攻击者可在该窗口内把
+// 中间目录组件 rename 成符号链接；单次叶子级 Lstat 会穿透中间链接照常放行，必须整链复查。
+func reverifyParentDir(rootDir, targetParent string) error {
+	cleanRoot := filepath.Clean(rootDir)
+	cleanParent := filepath.Clean(targetParent)
+	if rel, err := filepath.Rel(cleanRoot, cleanParent); err == nil && rel != "." && !isOutsideRel(rel) {
+		info, err := os.Lstat(cleanRoot)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to traverse symlink directory: %s", cleanRoot)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("base path is not a directory: %s", cleanRoot)
+		}
+		return walkPathComponents(cleanRoot, rel, 0, false, false)
+	}
+	return verifyPathChainNoSymlink(cleanParent)
+}
+
 // resolveBackupPath 将目标路径映射到隔离备份根目录下，并严格校验结果不发生路径越界。
 func resolveBackupPath(backupRoot, dst string) (string, error) {
 	cleanRoot := filepath.Clean(backupRoot)

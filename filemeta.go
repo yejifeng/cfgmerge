@@ -214,20 +214,6 @@ func metaFromStatInfo(info fs.FileInfo, stripSpecial bool) fileModeMeta {
 	}
 }
 
-// applyOwnershipAndMode 向目标文件应用属主与权限位，并返回是否完整还原元数据。
-// 任一步骤失败均输出明确告警，避免在未成功还原时误报元数据已完整保留。
-func applyOwnershipAndMode(path string, uid, gid int, mode fs.FileMode, label string) bool {
-	if err := os.Chown(path, uid, gid); err != nil {
-		fmt.Fprintf(os.Stderr, "  -> Warning: %s failed (%d:%d): %v (mode %s)\n", label, uid, gid, err, modeOctal(mode))
-		return false
-	}
-	if err := os.Chmod(path, mode); err != nil {
-		fmt.Fprintf(os.Stderr, "  -> Warning: failed to restore permission bits (%s): %v\n", modeOctal(mode), err)
-		return false
-	}
-	return true
-}
-
 // specialBits 提取 setuid / setgid / sticky 特殊权限位。
 func specialBits(m fs.FileMode) fs.FileMode {
 	return m & (os.ModeSetuid | os.ModeSetgid | os.ModeSticky)

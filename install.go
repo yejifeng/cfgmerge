@@ -28,7 +28,7 @@ func backupExistingEntry(dst, backupRoot string, dstLstat fs.FileInfo) (fileMode
 	if _, err := os.Lstat(bakPath); err == nil {
 		return fileModeMeta{}, fmt.Errorf("backup already exists, refusing to overwrite: %s", bakPath)
 	}
-	if err := copyEntry(dst, bakPath, dstLstat); err != nil {
+	if err := copyEntry(backupRoot, dst, bakPath, dstLstat); err != nil {
 		return fileModeMeta{}, fmt.Errorf("backup failed: %w", err)
 	}
 	meta := metaFromStatInfo(dstLstat, true)
@@ -37,14 +37,14 @@ func backupExistingEntry(dst, backupRoot string, dstLstat fs.FileInfo) (fileMode
 }
 
 // installSymlinkEntry 安装符号链接条目；覆盖已有目标时先在同目录创建临时符号链接再原子 Rename，
-// 避免直接 os.Symlink 报 EEXIST 或写穿原目标。
-func installSymlinkEntry(src, dst string, exists bool) error {
+// 避免直接 os.Symlink 报 EEXIST 或写穿原目标。rootDir 用于写盘前的目标目录整链复查。
+func installSymlinkEntry(rootDir, src, dst string, exists bool) error {
 	target, err := os.Readlink(src)
 	if err != nil {
 		return fmt.Errorf("read staged symlink: %w", err)
 	}
 	if exists {
-		tmpLinkPath, terr := createTempSymlink(filepath.Dir(dst), target)
+		tmpLinkPath, terr := createTempSymlink(rootDir, filepath.Dir(dst), target)
 		if terr != nil {
 			return terr
 		}
@@ -53,7 +53,7 @@ func installSymlinkEntry(src, dst string, exists bool) error {
 			return fmt.Errorf("replace destination with symlink: %w", err)
 		}
 	} else {
-		if err := checkDirEntry(filepath.Dir(dst), false); err != nil {
+		if err := reverifyParentDir(rootDir, filepath.Dir(dst)); err != nil {
 			return fmt.Errorf("destination directory changed or unsafe: %w", err)
 		}
 		if err := os.Symlink(target, dst); err != nil {
@@ -66,7 +66,8 @@ func installSymlinkEntry(src, dst string, exists bool) error {
 
 // installRegularEntry 安装普通文件并处理目标权限/属主继承与状态提示：
 // 当覆盖已有文件时，只有属主与权限位均成功还原才报告“已完整保留元数据”，否则明确提示部分降级。
-func installRegularEntry(src, dst string, srcLstat fs.FileInfo, origMeta fileModeMeta, stripSpecialBits bool) error {
+// 属主在 Rename 前应用到临时文件 fd 上，避免 Rename 后按路径 chown 被符号链接/硬链接替换劫持。
+func installRegularEntry(rootDir, src, dst string, srcLstat fs.FileInfo, origMeta fileModeMeta, stripSpecialBits bool) error {
 	if !srcLstat.Mode().IsRegular() {
 		return fmt.Errorf("refusing to install special file (mode %s)", srcLstat.Mode().String())
 	}
@@ -74,29 +75,35 @@ func installRegularEntry(src, dst string, srcLstat fs.FileInfo, origMeta fileMod
 	// 覆盖已有文件时继承原文件的权限位（按需剥离特权位）；新建文件时使用暂存文件权限位，
 	// 组/全局可写位会带来多用户主机上的提权面，统一剥离并明确告警。
 	finalMode := permBits(srcLstat.Mode(), stripSpecialBits)
+	var owner *fileModeMeta
+	ownerLabel := ""
 	if origMeta.valid {
 		finalMode = permBits(origMeta.mode, stripSpecialBits)
-	} else if hasGroupOrWorldWritable(finalMode) {
-		finalMode &^= 0o022
-		fmt.Fprintf(os.Stderr, "  -> Warning: stripped group/world-writable bits for new file (mode %s): %s\n", modeOctal(finalMode), dst)
+		owner = &fileModeMeta{uid: origMeta.uid, gid: origMeta.gid, valid: true}
+		ownerLabel = "preserve ownership"
+	} else {
+		if hasGroupOrWorldWritable(finalMode) {
+			finalMode &^= 0o022
+			fmt.Fprintf(os.Stderr, "  -> Warning: stripped group/world-writable bits for new file (mode %s): %s\n", modeOctal(finalMode), dst)
+		}
+		if os.Geteuid() == 0 {
+			owner = &fileModeMeta{uid: 0, gid: 0, valid: true}
+			ownerLabel = "chown root:root"
+		}
 	}
 
-	if err := copyRegularFile(src, dst, finalMode, srcLstat); err != nil {
+	chownOK, err := copyRegularFile(rootDir, src, dst, finalMode, srcLstat, owner, ownerLabel)
+	if err != nil {
 		return err
 	}
 
 	if origMeta.valid {
-		if applyOwnershipAndMode(dst, origMeta.uid, origMeta.gid, finalMode, "preserve ownership") {
+		if chownOK {
 			fmt.Printf("  -> Updated and preserved metadata (%s, %d:%d)\n", modeOctal(finalMode), origMeta.uid, origMeta.gid)
 		} else {
 			fmt.Printf("  -> Updated file content, but metadata restoration was incomplete (target mode %s, %d:%d)\n", modeOctal(finalMode), origMeta.uid, origMeta.gid)
 		}
 	} else {
-		if os.Geteuid() == 0 {
-			if err := os.Chown(dst, 0, 0); err != nil {
-				fmt.Fprintf(os.Stderr, "  -> Warning: chown root:root failed: %v\n", err)
-			}
-		}
 		fmt.Printf("  -> Installed new file: %s\n", dst)
 	}
 	return nil
@@ -125,15 +132,15 @@ func installFileWithOptions(src, dst, destRoot, backupRoot string, stripSpecialB
 	}
 
 	if srcLstat.Mode()&os.ModeSymlink != 0 {
-		return installSymlinkEntry(src, dst, exists)
+		return installSymlinkEntry(destRoot, src, dst, exists)
 	}
-	return installRegularEntry(src, dst, srcLstat, origMeta, stripSpecialBits)
+	return installRegularEntry(destRoot, src, dst, srcLstat, origMeta, stripSpecialBits)
 }
 
 // createTempSymlink 在指定目录生成随机后缀的临时符号链接，用于安全原子替换已有条目。
-func createTempSymlink(dir, target string) (string, error) {
-	// 创建前二次复查目标目录，收窄调用方校验与本函数写盘之间的 TOCTOU 窗口。
-	if err := checkDirEntry(dir, false); err != nil {
+func createTempSymlink(rootDir, dir, target string) (string, error) {
+	// 创建前对目标目录整链二次复查，收窄调用方校验与本函数写盘之间的 TOCTOU 窗口。
+	if err := reverifyParentDir(rootDir, dir); err != nil {
 		return "", fmt.Errorf("destination directory changed or unsafe: %w", err)
 	}
 	for i := 0; i < 10; i++ {
@@ -214,11 +221,15 @@ func snapshotSymlinkTarget(src, snapPath string) error {
 }
 
 // copyEntry 备份单个符号链接（并可选快照目标内容）或普通文件，剥离特权位后尽量保留属主与权限。
-func copyEntry(src, dst string, info fs.FileInfo) error {
+func copyEntry(rootDir, src, dst string, info fs.FileInfo) error {
 	if info.Mode()&os.ModeSymlink != 0 {
 		target, err := os.Readlink(src)
 		if err != nil {
 			return err
+		}
+		// 写盘前整链复查备份父目录，收窄初始校验与 Symlink/快照创建之间的 TOCTOU 窗口。
+		if err := reverifyParentDir(rootDir, filepath.Dir(dst)); err != nil {
+			return fmt.Errorf("backup directory changed or unsafe: %w", err)
 		}
 		if err := os.Symlink(target, dst); err != nil {
 			return err
@@ -242,44 +253,48 @@ func copyEntry(src, dst string, info fs.FileInfo) error {
 		return fmt.Errorf("refusing to back up special file (mode %s)", info.Mode().String())
 	}
 	safePerm := permBits(info.Mode(), true)
-	if err := copyRegularFile(src, dst, safePerm, info); err != nil {
-		return err
-	}
+	var owner *fileModeMeta
+	ownerLabel := ""
 	if meta := metaFromStatInfo(info, true); meta.valid {
-		_ = applyOwnershipAndMode(dst, meta.uid, meta.gid, safePerm, "preserve backup ownership")
+		owner = &meta
+		ownerLabel = "preserve backup ownership"
 	}
-	return nil
+	_, err := copyRegularFile(rootDir, src, dst, safePerm, info, owner, ownerLabel)
+	return err
 }
 
 // copyRegularFile 先在目标同目录创建临时文件并 fsync，最后 Rename 原子替换，防止半写文件暴露。
+// owner 非 nil 时在 Rename 前把属主应用到临时文件 fd 上，避免 Rename 后按路径 chown 被
+// 目录内符号链接或硬链接替换劫持（rename→chown 竞态）；ownerLabel 用于属主应用失败时的告警。
 // expectSrc 非 nil 时校验源文件 Dev/Inode/大小/mtime 未变化，拒绝对比后被替换的源文件（TOCTOU）。
-func copyRegularFile(src, dst string, mode fs.FileMode, expectSrc os.FileInfo) error {
+func copyRegularFile(rootDir, src, dst string, mode fs.FileMode, expectSrc os.FileInfo, owner *fileModeMeta, ownerLabel string) (chownOK bool, err error) {
+	chownOK = true
 	in, err := openRegularFile(src)
 	if err != nil {
-		return err
+		return chownOK, err
 	}
 	defer in.Close()
 
 	if expectSrc != nil {
 		finfo, err := in.Stat()
 		if err != nil {
-			return err
+			return chownOK, err
 		}
 		st1, ok1 := finfo.Sys().(*syscall.Stat_t)
 		st2, ok2 := expectSrc.Sys().(*syscall.Stat_t)
 		if ok1 && ok2 && (st1.Dev != st2.Dev || st1.Ino != st2.Ino || finfo.Size() != expectSrc.Size() || !finfo.ModTime().Equal(expectSrc.ModTime())) {
-			return fmt.Errorf("%s: changed during operation, refusing to copy", src)
+			return chownOK, fmt.Errorf("%s: changed during operation, refusing to copy", src)
 		}
 	}
 
-	// 写入前二次复查目标父目录，收窄早期校验与 CreateTemp/Rename 之间的 TOCTOU 窗口。
-	if err := checkDirEntry(filepath.Dir(dst), false); err != nil {
-		return fmt.Errorf("destination directory changed or unsafe: %w", err)
+	// 写入前对目标父目录整链二次复查，收窄早期校验与 CreateTemp/Rename 之间的 TOCTOU 窗口。
+	if err := reverifyParentDir(rootDir, filepath.Dir(dst)); err != nil {
+		return chownOK, fmt.Errorf("destination directory changed or unsafe: %w", err)
 	}
 
 	tmp, err := os.CreateTemp(filepath.Dir(dst), ".cfgmerge.tmp.*")
 	if err != nil {
-		return err
+		return chownOK, err
 	}
 	tmpPath := tmp.Name()
 	defer func() {
@@ -289,18 +304,28 @@ func copyRegularFile(src, dst string, mode fs.FileMode, expectSrc os.FileInfo) e
 	buf := make([]byte, copyBufSize)
 	if _, err := io.CopyBuffer(tmp, in, buf); err != nil {
 		tmp.Close()
-		return err
+		return chownOK, err
+	}
+	// 属主必须在 Rename 前应用到本 fd：Rename 之后目标路径可能已被替换为攻击者
+	// 控制的符号链接/硬链接，届时按路径 chown/chmod 会作用到任意文件。
+	if owner != nil {
+		if cErr := tmp.Chown(owner.uid, owner.gid); cErr != nil {
+			chownOK = false
+			if ownerLabel != "" {
+				fmt.Fprintf(os.Stderr, "  -> Warning: %s failed (%d:%d): %v (mode %s)\n", ownerLabel, owner.uid, owner.gid, cErr, modeOctal(mode))
+			}
+		}
 	}
 	if err := tmp.Chmod(mode); err != nil {
 		tmp.Close()
-		return err
+		return chownOK, err
 	}
 	if err := tmp.Sync(); err != nil {
 		tmp.Close()
-		return err
+		return chownOK, err
 	}
 	if err := tmp.Close(); err != nil {
-		return err
+		return chownOK, err
 	}
-	return os.Rename(tmpPath, dst)
+	return chownOK, os.Rename(tmpPath, dst)
 }

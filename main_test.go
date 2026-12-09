@@ -561,6 +561,34 @@ func TestEnsureParentDirRejectsNonDirComponent(t *testing.T) {
 	}
 }
 
+// TestReverifyParentDirDetectsIntermediateSymlinkSwap 验证写盘前整链复查能识别
+// 初始校验后被替换为符号链接的中间目录组件，而单次叶子级 Lstat 会穿透该链接放行。
+func TestReverifyParentDirDetectsIntermediateSymlinkSwap(t *testing.T) {
+	tmpDir := t.TempDir()
+	rootDir := filepath.Join(tmpDir, "dest")
+	mustMkdir(t, rootDir)
+	targetParent := filepath.Join(rootDir, "a", "b")
+	if err := ensureParentDir(rootDir, targetParent, 0o755); err != nil {
+		t.Fatalf("ensureParentDir failed: %v", err)
+	}
+	if err := reverifyParentDir(rootDir, targetParent); err != nil {
+		t.Fatalf("reverify should pass for intact chain: %v", err)
+	}
+
+	// 模拟备份 I/O 窗口内攻击者将中间组件 a 替换为指向外部真实目录的符号链接。
+	attackerDir := filepath.Join(tmpDir, "attacker")
+	mustMkdir(t, filepath.Join(attackerDir, "b"))
+	if err := os.RemoveAll(filepath.Join(rootDir, "a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(attackerDir, filepath.Join(rootDir, "a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := reverifyParentDir(rootDir, targetParent); err == nil || !strings.Contains(err.Error(), "symlink directory") {
+		t.Fatalf("expected reverify to reject swapped intermediate symlink, got: %v", err)
+	}
+}
+
 // TestIsSameContentWithMeta 验证相同/不同内容文件与大小差异文件的判断逻辑。
 func TestIsSameContentWithMeta(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -891,7 +919,7 @@ func TestInstallFileStripsSpecialBitsAndRejectsChangedSrc(t *testing.T) {
 	staleInfo := mustLstat(t, raceSrc)
 	_ = os.Remove(raceSrc)
 	mustWrite(t, raceSrc, []byte("replaced-longer-content"), 0644)
-	if err := copyRegularFile(raceSrc, raceDst, 0644, staleInfo); err == nil || !strings.Contains(err.Error(), "changed during operation") {
+	if _, err := copyRegularFile(tmpDir, raceSrc, raceDst, 0644, staleInfo, nil, ""); err == nil || !strings.Contains(err.Error(), "changed during operation") {
 		t.Fatalf("expected changed during operation error, got: %v", err)
 	}
 }
@@ -1000,18 +1028,25 @@ func TestDryRunCLIIntegration(t *testing.T) {
 	}
 }
 
-// TestApplyOwnershipAndModeAndPreviewMeta 验证属主/权限应用辅助函数与预览元信息复用路径。
-func TestApplyOwnershipAndModeAndPreviewMeta(t *testing.T) {
+// TestCopyRegularFileOwnershipAndPreviewMeta 验证临时文件 fd 属主/权限应用与预览元信息复用路径。
+func TestCopyRegularFileOwnershipAndPreviewMeta(t *testing.T) {
 	tmpDir := t.TempDir()
-	target := filepath.Join(tmpDir, "owned.conf")
-	mustWrite(t, target, []byte("hello\n"), 0o640)
+	srcFile := filepath.Join(tmpDir, "owned.src")
+	mustWrite(t, srcFile, []byte("hello\n"), 0o644)
+	targetDir := filepath.Join(tmpDir, "out")
+	mustMkdir(t, targetDir)
+	target := filepath.Join(targetDir, "owned.conf")
 
-	var appliedOK bool
+	var chownOK bool
+	var copyErr error
 	errOut := captureStderr(t, func() {
-		appliedOK = applyOwnershipAndMode(target, os.Geteuid(), os.Getegid(), 0o600, "apply test ownership")
+		chownOK, copyErr = copyRegularFile(tmpDir, srcFile, target, 0o600, nil, &fileModeMeta{valid: true, uid: os.Geteuid(), gid: os.Getegid()}, "apply test ownership")
 	})
-	if !appliedOK {
-		t.Fatalf("expected applyOwnershipAndMode to return true")
+	if copyErr != nil {
+		t.Fatalf("copyRegularFile failed: %v", copyErr)
+	}
+	if !chownOK {
+		t.Fatalf("expected ownership application to succeed")
 	}
 	if errOut != "" {
 		t.Fatalf("expected no stderr warnings when setting current uid/gid and mode 0600, got: %q", errOut)
@@ -1019,6 +1054,9 @@ func TestApplyOwnershipAndModeAndPreviewMeta(t *testing.T) {
 	info := mustLstat(t, target)
 	if info.Mode().Perm() != 0o600 {
 		t.Errorf("expected mode 0600, got %04o", info.Mode().Perm())
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != os.Geteuid() || int(st.Gid) != os.Getegid() {
+		t.Errorf("expected ownership %d:%d, got %+v", os.Geteuid(), os.Getegid(), info.Sys())
 	}
 
 	binPath := filepath.Join(tmpDir, "sample.bin")
@@ -1099,7 +1137,7 @@ func TestAbortWritesToStderrAndMetadataIncompleteNotice(t *testing.T) {
 		var stdOut string
 		errOut := captureStderr(t, func() {
 			stdOut = captureStdout(t, func() {
-				if err := installRegularEntry(srcFile, dstFile, srcLstat, origMeta, true); err != nil {
+				if err := installRegularEntry(destDir, srcFile, dstFile, srcLstat, origMeta, true); err != nil {
 					t.Fatalf("installRegularEntry failed: %v", err)
 				}
 			})
