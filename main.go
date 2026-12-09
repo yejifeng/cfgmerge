@@ -169,6 +169,7 @@ func collectStagedFiles(stagedDir string) ([]string, error) {
 }
 
 // processEntry 对比单个相对路径在 stagedDir 与 destRoot 中的状态，完成预览与交互处理。
+// 返回 changed 表示条目存在差异，abort 表示用户选择终止整个会话。
 func processEntry(rel, stagedDir, destRoot, backupRoot string, dryRun bool, session *termSession) (changed bool, abort bool) {
 	srcFile := filepath.Join(stagedDir, rel)
 	dstFile := filepath.Join(destRoot, rel)

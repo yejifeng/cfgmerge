@@ -347,6 +347,7 @@ func restoreTermios(fd uintptr, orig *syscall.Termios) {
 }
 
 // waitForSpace 在非规范模式下等待空格翻页或 q 跳过；遇到 EOF 或中断键时恢复终端并清理后退出。
+// 返回 true 表示用户选择跳过剩余预览。
 func waitForSpace(session *termSession) bool {
 	fd := os.Stdin.Fd()
 	var orig syscall.Termios

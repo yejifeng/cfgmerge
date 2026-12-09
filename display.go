@@ -248,6 +248,7 @@ func showColorDiffWithPager(oldFile, newFile string, pager *linePager) {
 }
 
 // runSdiffMerge 在会话受控临时目录中创建临时输出文件，调用 sdiff -o 完成交互式合并。
+// 返回合并结果临时文件路径与 ok；ok 为 false 表示工具不可用或合并流程未能开始。
 func runSdiffMerge(oldFile, newFile string, session *termSession) (string, bool) {
 	if sdiffBin == "" {
 		fmt.Fprintf(os.Stderr, "  -> sdiff merge unavailable: trusted sdiff binary not found\n")

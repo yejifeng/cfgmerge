@@ -107,7 +107,7 @@ func readSampleAt(f *os.File, offset int64, buf []byte, stripBOM bool) bool {
 }
 
 // isPlainTextFileWithInfo 复用已获取的 Lstat 元信息判断文件是否为纯文本，避免重复 Lstat。
-// 超过 fullTextCheckMax（1MB）的大文件采用步长抽样以兼顾性能与内存占用（存在极端间隙漏检的折中说明）。
+// 超过 fullTextCheckMax（1MB）的大文件按固定步长抽样检测以兼顾性能与内存；步长间隙内的异常字节可能漏检（已知折中）。
 func isPlainTextFileWithInfo(path string, info fs.FileInfo) bool {
 	if info == nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return false

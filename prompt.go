@@ -6,6 +6,7 @@ import (
 	"strings"
 )
 
+// promptResult 表示一次交互动作处理后的流转结果。
 type promptResult int
 
 const (
@@ -15,6 +16,7 @@ const (
 )
 
 // promptOption 定义交互提示中的动作选项，统一不同场景的交互循环与输入校验。
+// handler 返回 (结果, handled)：handled 为 true 时以该结果结束循环，false 则继续等待输入（如重看 diff/hash）。
 type promptOption struct {
 	key     string
 	handler func() (promptResult, bool)

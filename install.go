@@ -241,6 +241,7 @@ func copyEntry(src, dst string, info fs.FileInfo) error {
 }
 
 // copyRegularFile 先在目标同目录创建临时文件并 fsync，最后 Rename 原子替换，防止半写文件暴露。
+// expectSrc 非 nil 时校验源文件 Dev/Inode/大小/mtime 未变化，拒绝对比后被替换的源文件（TOCTOU）。
 func copyRegularFile(src, dst string, mode fs.FileMode, expectSrc os.FileInfo) error {
 	in, err := openRegularFile(src)
 	if err != nil {
