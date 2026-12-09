@@ -54,8 +54,8 @@ func runPromptLoop(prompt, invalidMsg string, session *termSession, options []pr
 }
 
 // runInstallAction 封装单次安装动作执行与统一错误输出。
-func runInstallAction(srcFile, dstFile, destRoot, backupRoot, verb string, stripSpecialBits bool) {
-	if err := installFileWithOptions(srcFile, dstFile, destRoot, backupRoot, stripSpecialBits); err != nil {
+func runInstallAction(srcFile, dstFile, destRoot, backupRoot, verb string, stripSpecialBits bool, expect installExpect) {
+	if err := installFileWithOptions(srcFile, dstFile, destRoot, backupRoot, stripSpecialBits, expect); err != nil {
 		fmt.Fprintf(os.Stderr, "  -> %s failed: %v\n", verb, err)
 	}
 }
@@ -73,7 +73,7 @@ func handleNewFilePrompt(srcFile, dstFile, destRoot, backupRoot string, session 
 }
 
 // handleBinaryPrompt 处理二进制差异文件的交互确认与哈希重查。
-func handleBinaryPrompt(srcFile, dstFile, destRoot, backupRoot string, dstMeta, srcMeta *fileInspectMeta, session *termSession) promptResult {
+func handleBinaryPrompt(srcFile, dstFile, destRoot, backupRoot string, session *termSession) promptResult {
 	return runPromptLoop(
 		"Action: [i]nstall overwrite  [h]ash again  [s]kip  [q]uit > ",
 		"Invalid input. Please enter i, h, s, or q.",
@@ -83,7 +83,8 @@ func handleBinaryPrompt(srcFile, dstFile, destRoot, backupRoot string, dstMeta, 
 			{
 				key: "h",
 				handler: func() (promptResult, bool) {
-					printBinaryComparisonWithMeta(dstFile, srcFile, dstMeta, srcMeta)
+					// 传 nil 元信息强制重新 Lstat / Readlink / 哈希，确保“再次哈希”反映当前磁盘内容而非首次对比缓存。
+					printBinaryComparisonWithMeta(dstFile, srcFile, nil, nil)
 					return promptContinue, false
 				},
 			},
@@ -103,8 +104,9 @@ func previewAndConfirmMergedFile(dstFile, mergedTmp string, dryRun bool, session
 }
 
 // installMergedTempFile 安装合并产物（默认剥离特权位）；若安装失败则脱离托管并保留临时文件便于重试。
+// 合并产物位于 0700 会话临时目录且内容即用户预览确认的结果，无需再做审批绑定。
 func installMergedTempFile(mergedTmp, dstFile, destRoot, backupRoot string, session *termSession) promptResult {
-	if err := installFileWithOptions(mergedTmp, dstFile, destRoot, backupRoot, true); err != nil {
+	if err := installFileWithOptions(mergedTmp, dstFile, destRoot, backupRoot, true, installExpect{}); err != nil {
 		fmt.Fprintf(os.Stderr, "  -> Install failed: %v\n", err)
 		modeStr := "0600"
 		if info, sErr := os.Stat(mergedTmp); sErr == nil {
@@ -156,11 +158,13 @@ func handleTextDiffPrompt(srcFile, dstFile, destRoot, backupRoot string, dryRun 
 }
 
 // newInstallPromptOption 构造触发文件安装并在完成后推进至下一条目的交互选项。
+// 在菜单展示时即采集源指纹，把用户思考时间纳入审批绑定窗口，防止审阅后替换源内容。
 func newInstallPromptOption(srcFile, dstFile, destRoot, backupRoot, verb string, stripSpecialBits bool) promptOption {
+	expect := captureInstallExpect(srcFile)
 	return promptOption{
 		key: "i",
 		handler: func() (promptResult, bool) {
-			runInstallAction(srcFile, dstFile, destRoot, backupRoot, verb, stripSpecialBits)
+			runInstallAction(srcFile, dstFile, destRoot, backupRoot, verb, stripSpecialBits, expect)
 			return promptNextFile, true
 		},
 	}

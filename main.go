@@ -222,7 +222,7 @@ func processEntry(rel, stagedDir, destRoot, backupRoot string, dryRun bool, sess
 			fmt.Printf("%s[DRY-RUN] Binary SHA256 differs; pending overwrite -> %s%s\n", colorCyan, dstFile, colorReset)
 			return true, false
 		}
-		return true, handleBinaryPrompt(srcFile, dstFile, destRoot, backupRoot, dstMeta, srcMeta, session) == promptAbort
+		return true, handleBinaryPrompt(srcFile, dstFile, destRoot, backupRoot, session) == promptAbort
 	}
 
 	pager := newLinePager(!dryRun, session)

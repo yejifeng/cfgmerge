@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -14,6 +15,44 @@ import (
 
 // maxSymlinkSnapBytes 限制符号链接目标快照的最大字节数，防止超大目标拖垮备份或耗尽磁盘。
 var maxSymlinkSnapBytes int64 = 16 * 1024 * 1024
+
+// installExpect 绑定交互菜单出现前用户已审阅的源条目特征（类型 + 内容指纹）。
+// 安装时若源内容或类型与审阅时不一致则拒绝安装，防止预览与写盘之间的审批绕过。
+// bound 为 false 表示未建立绑定（如 sdiff 合并产物安装或预览阶段读取失败）。
+type installExpect struct {
+	bound         bool
+	isSymlink     bool
+	sha256Hex     string
+	symlinkTarget string
+}
+
+// captureInstallExpect 采集源条目的当前类型与内容指纹，作为安装前的审批绑定。
+// 普通文件哈希失败时退化为未绑定并输出告警；安装阶段仍受 expectSrc 自洽校验保护。
+func captureInstallExpect(src string) installExpect {
+	info, err := os.Lstat(src)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "  -> Warning: cannot bind install review for %s: %v\n", src, err)
+		return installExpect{}
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		target, rerr := os.Readlink(src)
+		if rerr != nil {
+			fmt.Fprintf(os.Stderr, "  -> Warning: cannot bind install review for %s: %v\n", src, rerr)
+			return installExpect{}
+		}
+		return installExpect{bound: true, isSymlink: true, symlinkTarget: target}
+	}
+	if !info.Mode().IsRegular() {
+		// 特殊文件会在安装阶段被拒绝，无需内容指纹。
+		return installExpect{bound: true}
+	}
+	sum, herr := sha256File(src)
+	if herr != nil {
+		fmt.Fprintf(os.Stderr, "  -> Warning: cannot bind install review for %s: %v\n", src, herr)
+		return installExpect{}
+	}
+	return installExpect{bound: true, sha256Hex: sum}
+}
 
 // backupExistingEntry 将已存在的目标文件或符号链接备份到隔离备份目录中，并返回原有文件元数据。
 // 备份元数据剥离 setuid/setgid/sticky 特权位，遵循最小权限原则避免特权位扩散。
@@ -38,10 +77,14 @@ func backupExistingEntry(dst, backupRoot string, dstLstat fs.FileInfo) (fileMode
 
 // installSymlinkEntry 安装符号链接条目；覆盖已有目标时先在同目录创建临时符号链接再原子 Rename，
 // 避免直接 os.Symlink 报 EEXIST 或写穿原目标。rootDir 用于写盘前的目标目录整链复查。
-func installSymlinkEntry(rootDir, src, dst string, exists bool) error {
+// expect 与预览时绑定时会校验链接目标字符串，防止审阅后目标被改写。
+func installSymlinkEntry(rootDir, src, dst string, expect installExpect, exists bool) error {
 	target, err := os.Readlink(src)
 	if err != nil {
 		return fmt.Errorf("read staged symlink: %w", err)
+	}
+	if expect.bound && expect.isSymlink && target != expect.symlinkTarget {
+		return fmt.Errorf("symlink target changed after review, refusing to install: %s", src)
 	}
 	if exists {
 		tmpLinkPath, terr := createTempSymlink(rootDir, filepath.Dir(dst), target)
@@ -67,7 +110,7 @@ func installSymlinkEntry(rootDir, src, dst string, exists bool) error {
 // installRegularEntry 安装普通文件并处理目标权限/属主继承与状态提示：
 // 当覆盖已有文件时，只有属主与权限位均成功还原才报告“已完整保留元数据”，否则明确提示部分降级。
 // 属主在 Rename 前应用到临时文件 fd 上，避免 Rename 后按路径 chown 被符号链接/硬链接替换劫持。
-func installRegularEntry(rootDir, src, dst string, srcLstat fs.FileInfo, origMeta fileModeMeta, stripSpecialBits bool) error {
+func installRegularEntry(rootDir, src, dst string, srcLstat fs.FileInfo, origMeta fileModeMeta, stripSpecialBits bool, expect installExpect) error {
 	if !srcLstat.Mode().IsRegular() {
 		return fmt.Errorf("refusing to install special file (mode %s)", srcLstat.Mode().String())
 	}
@@ -92,7 +135,7 @@ func installRegularEntry(rootDir, src, dst string, srcLstat fs.FileInfo, origMet
 		}
 	}
 
-	chownOK, err := copyRegularFile(rootDir, src, dst, finalMode, srcLstat, owner, ownerLabel)
+	chownOK, err := copyRegularFile(rootDir, src, dst, finalMode, srcLstat, owner, ownerLabel, expect)
 	if err != nil {
 		return err
 	}
@@ -110,7 +153,8 @@ func installRegularEntry(rootDir, src, dst string, srcLstat fs.FileInfo, origMet
 }
 
 // installFileWithOptions 先备份已有目标（若存在），再将暂存普通文件或符号链接安装到目标路径。
-func installFileWithOptions(src, dst, destRoot, backupRoot string, stripSpecialBits bool) error {
+// expect 为交互菜单出现前采集的源条目指纹；安装时类型或内容不符即拒绝，防止审批绕过。
+func installFileWithOptions(src, dst, destRoot, backupRoot string, stripSpecialBits bool, expect installExpect) error {
 	if err := ensureParentDir(destRoot, filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
@@ -118,6 +162,9 @@ func installFileWithOptions(src, dst, destRoot, backupRoot string, stripSpecialB
 	srcLstat, err := os.Lstat(src)
 	if err != nil {
 		return err
+	}
+	if expect.bound && expect.isSymlink != (srcLstat.Mode()&os.ModeSymlink != 0) {
+		return fmt.Errorf("source entry type changed after review, refusing to install: %s", src)
 	}
 
 	dstLstat, dstErr := os.Lstat(dst)
@@ -132,9 +179,9 @@ func installFileWithOptions(src, dst, destRoot, backupRoot string, stripSpecialB
 	}
 
 	if srcLstat.Mode()&os.ModeSymlink != 0 {
-		return installSymlinkEntry(destRoot, src, dst, exists)
+		return installSymlinkEntry(destRoot, src, dst, expect, exists)
 	}
-	return installRegularEntry(destRoot, src, dst, srcLstat, origMeta, stripSpecialBits)
+	return installRegularEntry(destRoot, src, dst, srcLstat, origMeta, stripSpecialBits, expect)
 }
 
 // createTempSymlink 在指定目录生成随机后缀的临时符号链接，用于安全原子替换已有条目。
@@ -259,7 +306,7 @@ func copyEntry(rootDir, src, dst string, info fs.FileInfo) error {
 		owner = &meta
 		ownerLabel = "preserve backup ownership"
 	}
-	_, err := copyRegularFile(rootDir, src, dst, safePerm, info, owner, ownerLabel)
+	_, err := copyRegularFile(rootDir, src, dst, safePerm, info, owner, ownerLabel, installExpect{})
 	return err
 }
 
@@ -267,7 +314,9 @@ func copyEntry(rootDir, src, dst string, info fs.FileInfo) error {
 // owner 非 nil 时在 Rename 前把属主应用到临时文件 fd 上，避免 Rename 后按路径 chown 被
 // 目录内符号链接或硬链接替换劫持（rename→chown 竞态）；ownerLabel 用于属主应用失败时的告警。
 // expectSrc 非 nil 时校验源文件 Dev/Inode/大小/mtime 未变化，拒绝对比后被替换的源文件（TOCTOU）。
-func copyRegularFile(rootDir, src, dst string, mode fs.FileMode, expectSrc os.FileInfo, owner *fileModeMeta, ownerLabel string) (chownOK bool, err error) {
+// expect 携带审阅时绑定的内容摘要时，边拷贝边哈希并在 Rename 前比对，
+// 确保原子替换的字节与用户批准的内容完全一致。
+func copyRegularFile(rootDir, src, dst string, mode fs.FileMode, expectSrc os.FileInfo, owner *fileModeMeta, ownerLabel string, expect installExpect) (chownOK bool, err error) {
 	chownOK = true
 	in, err := openRegularFile(src)
 	if err != nil {
@@ -302,7 +351,17 @@ func copyRegularFile(rootDir, src, dst string, mode fs.FileMode, expectSrc os.Fi
 	}()
 
 	buf := make([]byte, copyBufSize)
-	if _, err := io.CopyBuffer(tmp, in, buf); err != nil {
+	if expect.bound && expect.sha256Hex != "" {
+		h := sha256.New()
+		if _, err := io.CopyBuffer(io.MultiWriter(tmp, h), in, buf); err != nil {
+			tmp.Close()
+			return chownOK, err
+		}
+		if hex.EncodeToString(h.Sum(nil)) != expect.sha256Hex {
+			tmp.Close()
+			return chownOK, fmt.Errorf("%s: content changed after review, refusing to install", src)
+		}
+	} else if _, err := io.CopyBuffer(tmp, in, buf); err != nil {
 		tmp.Close()
 		return chownOK, err
 	}

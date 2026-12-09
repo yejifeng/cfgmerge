@@ -390,22 +390,20 @@ func TestInteractivePromptsActions(t *testing.T) {
 	binSrc := filepath.Join(tmpDir, "b.bin")
 	mustWrite(t, binDst, []byte{0x00, 0x01}, 0644)
 	mustWrite(t, binSrc, []byte{0x00, 0x02}, 0644)
-	dstInfo := mustLstat(t, binDst)
-	srcInfo := mustLstat(t, binSrc)
-	withStdin(t, "h\ns\n", func() {
-		res := handleBinaryPrompt(
-			binSrc,
-			binDst,
-			destDir,
-			bakDir,
-			newFileInspectMeta(binDst, dstInfo),
-			newFileInspectMeta(binSrc, srcInfo),
-			session,
-		)
-		if res != promptNextFile {
-			t.Errorf("expected promptNextFile on s, got %v", res)
-		}
+	// [h] 必须重新读取磁盘内容：把源替换为新内容后，输出应包含新摘要而非首次对比的缓存。
+	mustWrite(t, binSrc, []byte{0x00, 0x03}, 0644)
+	freshHashOut := captureStdout(t, func() {
+		withStdin(t, "h\ns\n", func() {
+			res := handleBinaryPrompt(binSrc, binDst, destDir, bakDir, session)
+			if res != promptNextFile {
+				t.Errorf("expected promptNextFile on s, got %v", res)
+			}
+		})
 	})
+	newSum := sha256.Sum256([]byte{0x00, 0x03})
+	if !strings.Contains(freshHashOut, hex.EncodeToString(newSum[:])) {
+		t.Errorf("expected [h] to re-hash current staged content, got:\n%s", freshHashOut)
+	}
 
 	installFakeDiffTools(
 		t,
@@ -787,7 +785,7 @@ func TestInstallFileNewAndOverwrite(t *testing.T) {
 	dstNew := filepath.Join(destDir, "usr/local/etc/nginx/nginx.conf")
 	mustWrite(t, srcNew, []byte("worker_processes auto;\n"), 0644)
 
-	if err := installFileWithOptions(srcNew, dstNew, destDir, backupDir, true); err != nil {
+	if err := installFileWithOptions(srcNew, dstNew, destDir, backupDir, true, installExpect{}); err != nil {
 		t.Fatalf("installFile failed for new file: %v", err)
 	}
 	if gotNew := string(mustRead(t, dstNew)); gotNew != "worker_processes auto;\n" {
@@ -800,7 +798,7 @@ func TestInstallFileNewAndOverwrite(t *testing.T) {
 	mustWrite(t, dstExisting, []byte("PermitRootLogin yes\n"), 0600)
 	mustWrite(t, srcUpdated, []byte("PermitRootLogin prohibit-password\n"), 0644)
 
-	if err := installFileWithOptions(srcUpdated, dstExisting, destDir, backupDir, true); err != nil {
+	if err := installFileWithOptions(srcUpdated, dstExisting, destDir, backupDir, true, installExpect{}); err != nil {
 		t.Fatalf("installFile failed for overwrite: %v", err)
 	}
 	infoExisting := mustLstat(t, dstExisting)
@@ -826,10 +824,10 @@ func TestInstallFileBackupCollisionAndSymlinkDirRejected(t *testing.T) {
 	srcFile := filepath.Join(tmpDir, "staged.conf")
 	mustWrite(t, srcFile, []byte("v2\n"), 0644)
 
-	if err := installFileWithOptions(srcFile, dstFile, destDir, backupDir, true); err != nil {
+	if err := installFileWithOptions(srcFile, dstFile, destDir, backupDir, true, installExpect{}); err != nil {
 		t.Fatalf("first installFile failed: %v", err)
 	}
-	if err := installFileWithOptions(srcFile, dstFile, destDir, backupDir, true); err == nil || !strings.Contains(err.Error(), "backup already exists") {
+	if err := installFileWithOptions(srcFile, dstFile, destDir, backupDir, true, installExpect{}); err == nil || !strings.Contains(err.Error(), "backup already exists") {
 		t.Fatalf("expected backup collision error, got: %v", err)
 	}
 
@@ -838,7 +836,7 @@ func TestInstallFileBackupCollisionAndSymlinkDirRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	escapedDst := filepath.Join(symlinkParent, "escape.conf")
-	if err := installFileWithOptions(srcFile, escapedDst, destDir, backupDir, true); err == nil || !strings.Contains(err.Error(), "symlink directory") {
+	if err := installFileWithOptions(srcFile, escapedDst, destDir, backupDir, true, installExpect{}); err == nil || !strings.Contains(err.Error(), "symlink directory") {
 		t.Fatalf("expected symlink directory traversal to be rejected, got: %v", err)
 	}
 }
@@ -863,7 +861,7 @@ func TestInstallFileSymlinkAndOverSymlinkDst(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := installFileWithOptions(srcLink, dstLink, destDir, backupDir, true); err != nil {
+	if err := installFileWithOptions(srcLink, dstLink, destDir, backupDir, true, installExpect{}); err != nil {
 		t.Fatalf("installFile failed for symlink: %v", err)
 	}
 	if gotContent := string(mustRead(t, filepath.Join(backupDir, dstLink)+".content")); gotContent != "TZif-UTC-old\n" {
@@ -881,7 +879,7 @@ func TestInstallFileSymlinkAndOverSymlinkDst(t *testing.T) {
 
 	srcFile := filepath.Join(tmpDir, "staged-default")
 	mustWrite(t, srcFile, []byte("server {\n listen 443;\n}\n"), 0644)
-	if err := installFileWithOptions(srcFile, enabledLink, destDir, backupDir, true); err != nil {
+	if err := installFileWithOptions(srcFile, enabledLink, destDir, backupDir, true, installExpect{}); err != nil {
 		t.Fatalf("installFile failed over symlink dst: %v", err)
 	}
 	if gotAvail := string(mustRead(t, availFile)); gotAvail != "server {\n}\n" {
@@ -905,7 +903,7 @@ func TestInstallFileStripsSpecialBitsAndRejectsChangedSrc(t *testing.T) {
 	srcFile := filepath.Join(tmpDir, "staged.conf")
 	mustWrite(t, srcFile, []byte("new\n"), 0644)
 
-	if err := installFileWithOptions(srcFile, dstFile, destDir, backupDir, true); err != nil {
+	if err := installFileWithOptions(srcFile, dstFile, destDir, backupDir, true, installExpect{}); err != nil {
 		t.Fatalf("installFile failed: %v", err)
 	}
 	info := mustLstat(t, dstFile)
@@ -919,8 +917,90 @@ func TestInstallFileStripsSpecialBitsAndRejectsChangedSrc(t *testing.T) {
 	staleInfo := mustLstat(t, raceSrc)
 	_ = os.Remove(raceSrc)
 	mustWrite(t, raceSrc, []byte("replaced-longer-content"), 0644)
-	if _, err := copyRegularFile(tmpDir, raceSrc, raceDst, 0644, staleInfo, nil, ""); err == nil || !strings.Contains(err.Error(), "changed during operation") {
+	if _, err := copyRegularFile(tmpDir, raceSrc, raceDst, 0644, staleInfo, nil, "", installExpect{}); err == nil || !strings.Contains(err.Error(), "changed during operation") {
 		t.Fatalf("expected changed during operation error, got: %v", err)
+	}
+}
+
+// TestInstallRejectsApprovedContentSwap 验证审阅后源内容被替换时拒绝安装，且目标不被创建或修改。
+func TestInstallRejectsApprovedContentSwap(t *testing.T) {
+	tmpDir := t.TempDir()
+	stagedDir := filepath.Join(tmpDir, "staged")
+	destDir := filepath.Join(tmpDir, "dest")
+	backupDir := filepath.Join(tmpDir, "backups")
+	mustMkdir(t, stagedDir)
+
+	srcFile := filepath.Join(stagedDir, "app.conf")
+	dstFile := filepath.Join(destDir, "etc", "app.conf")
+	mustWrite(t, srcFile, []byte("safe=1\n"), 0644)
+	expect := captureInstallExpect(srcFile)
+
+	// 模拟审阅后攻击者原地替换内容。
+	mustWrite(t, srcFile, []byte("evil=1\n"), 0644)
+	if err := installFileWithOptions(srcFile, dstFile, destDir, backupDir, true, expect); err == nil || !strings.Contains(err.Error(), "content changed after review") {
+		t.Fatalf("expected content changed after review error, got: %v", err)
+	}
+	if _, err := os.Lstat(dstFile); !os.IsNotExist(err) {
+		t.Fatalf("destination must not be created when review binding fails, err=%v", err)
+	}
+
+	// 指纹与当前内容一致时允许安装。
+	expect = captureInstallExpect(srcFile)
+	if err := installFileWithOptions(srcFile, dstFile, destDir, backupDir, true, expect); err != nil {
+		t.Fatalf("installFile should succeed with matching review binding: %v", err)
+	}
+	if got := string(mustRead(t, dstFile)); got != "evil=1\n" {
+		t.Errorf("unexpected installed content: %q", got)
+	}
+}
+
+// TestInstallRejectsSymlinkTargetSwap 验证审阅后符号链接目标被改写时拒绝安装。
+func TestInstallRejectsSymlinkTargetSwap(t *testing.T) {
+	tmpDir := t.TempDir()
+	destDir := filepath.Join(tmpDir, "dest")
+	backupDir := filepath.Join(tmpDir, "backups")
+	mustMkdir(t, destDir)
+
+	srcLink := filepath.Join(tmpDir, "staged.link")
+	dstLink := filepath.Join(destDir, "installed.link")
+	if err := os.Symlink("/safe/target", srcLink); err != nil {
+		t.Fatal(err)
+	}
+	expect := captureInstallExpect(srcLink)
+
+	_ = os.Remove(srcLink)
+	if err := os.Symlink("/evil/target", srcLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := installFileWithOptions(srcLink, dstLink, destDir, backupDir, true, expect); err == nil || !strings.Contains(err.Error(), "symlink target changed after review") {
+		t.Fatalf("expected symlink target changed after review error, got: %v", err)
+	}
+	if _, err := os.Lstat(dstLink); !os.IsNotExist(err) {
+		t.Fatalf("destination link must not be created when review binding fails, err=%v", err)
+	}
+}
+
+// TestInstallRejectsSourceTypeSwap 验证审阅后源条目由普通文件替换为符号链接时拒绝安装。
+func TestInstallRejectsSourceTypeSwap(t *testing.T) {
+	tmpDir := t.TempDir()
+	destDir := filepath.Join(tmpDir, "dest")
+	backupDir := filepath.Join(tmpDir, "backups")
+	mustMkdir(t, destDir)
+
+	srcFile := filepath.Join(tmpDir, "staged.conf")
+	mustWrite(t, srcFile, []byte("safe=1\n"), 0644)
+	expect := captureInstallExpect(srcFile)
+
+	_ = os.Remove(srcFile)
+	if err := os.Symlink("/etc/passwd", srcFile); err != nil {
+		t.Fatal(err)
+	}
+	dstFile := filepath.Join(destDir, "etc", "passwd")
+	if err := installFileWithOptions(srcFile, dstFile, destDir, backupDir, true, expect); err == nil || !strings.Contains(err.Error(), "source entry type changed after review") {
+		t.Fatalf("expected source entry type changed after review error, got: %v", err)
+	}
+	if _, err := os.Lstat(dstFile); !os.IsNotExist(err) {
+		t.Fatalf("destination must not be created when source type binding fails, err=%v", err)
 	}
 }
 
@@ -1040,7 +1120,7 @@ func TestCopyRegularFileOwnershipAndPreviewMeta(t *testing.T) {
 	var chownOK bool
 	var copyErr error
 	errOut := captureStderr(t, func() {
-		chownOK, copyErr = copyRegularFile(tmpDir, srcFile, target, 0o600, nil, &fileModeMeta{valid: true, uid: os.Geteuid(), gid: os.Getegid()}, "apply test ownership")
+		chownOK, copyErr = copyRegularFile(tmpDir, srcFile, target, 0o600, nil, &fileModeMeta{valid: true, uid: os.Geteuid(), gid: os.Getegid()}, "apply test ownership", installExpect{})
 	})
 	if copyErr != nil {
 		t.Fatalf("copyRegularFile failed: %v", copyErr)
@@ -1137,7 +1217,7 @@ func TestAbortWritesToStderrAndMetadataIncompleteNotice(t *testing.T) {
 		var stdOut string
 		errOut := captureStderr(t, func() {
 			stdOut = captureStdout(t, func() {
-				if err := installRegularEntry(destDir, srcFile, dstFile, srcLstat, origMeta, true); err != nil {
+				if err := installRegularEntry(destDir, srcFile, dstFile, srcLstat, origMeta, true, installExpect{}); err != nil {
 					t.Fatalf("installRegularEntry failed: %v", err)
 				}
 			})
