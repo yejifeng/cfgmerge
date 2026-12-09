@@ -25,7 +25,29 @@
 
 ## 安装
 
-要求 Go 1.22+（构建）以及系统命令 `diff`、`sdiff`（合并功能；macOS 需安装 `diffutils`，`brew install diffutils`）。
+### 方式一：Homebrew（推荐 macOS / Linux 用户）
+自动安装 `cfgmerge` 及所需的 `diffutils`（`diff` / `sdiff`）依赖：
+```bash
+brew install yejifeng/tools/cfgmerge
+```
+
+### 方式二：下载预编译二进制文件（推荐 FreeBSD / Linux 服务器）
+前往 [GitHub Releases](https://github.com/yejifeng/cfgmerge/releases) 下载对应系统与架构的压缩包，解压即可直接运行（零外部运行时依赖）：
+
+```bash
+# 以 Linux amd64 为例（请将 VERSION 替换为最新版本号，如 0.1.2）
+curl -LO https://github.com/yejifeng/cfgmerge/releases/download/{VERSION}/cfgmerge_{VERSION}_linux_amd64.tar.gz
+tar -xzf cfgmerge_\${VERSION}_linux_amd64.tar.gz cfgmerge
+sudo install -m 0755 cfgmerge /usr/local/bin/cfgmerge
+```
+*(注：使用交互合并功能需确保系统已安装 `diff` 与 `sdiff`，FreeBSD/主流 Linux 发行版通常默认自带。)*
+*(注：合并功能；macOS 需安装 `diffutils`，`brew install diffutils`）*
+
+### 方式三：从源码构建
+要求 Go 1.22+：
+```bash
+go install github.com/yejifeng/cfgmerge@latest
+```
 
 ```bash
 # 使用 Task（推荐）

@@ -33,6 +33,24 @@ archives:
 checksum:
   name_template: "SHA256SUMS"
 
+brews:
+  - name: cfgmerge
+    repository:
+      owner: yejifeng
+      name: homebrew-tools
+      branch: main
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    directory: Formula
+    homepage: "https://github.com/yejifeng/cfgmerge"
+    description: "Interactive config file merge and deployment tool (similar to FreeBSD's mergemaster)."
+    license: "MIT"
+    dependencies:
+      - name: diffutils
+    install: |
+      bin.install "cfgmerge"
+    test: |
+      system "#{bin}/cfgmerge", "--version"
+
 changelog:
   sort: asc
   use: github
@@ -69,10 +87,9 @@ release:
   footer: |
     ---
     ### 快速安装
-    下载对应系统的压缩包并解压到 `/usr/local/bin`：
+    **macOS / Linux (Homebrew)**：
     ```bash
-    tar -xzf cfgmerge_{{ .Version }}_linux_amd64.tar.gz
-    sudo mv cfgmerge /usr/local/bin/
+    brew install yejifeng/tools/cfgmerge
     ```
     查看完整文档请访问 [README](https://github.com/yejifeng/cfgmerge#readme)。
 
