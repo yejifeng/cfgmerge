@@ -35,9 +35,44 @@ checksum:
 
 changelog:
   sort: asc
+  use: github
   filters:
     exclude:
       - "^docs:"
       - "^test:"
       - "^chore:"
+      - "^ci:"
+      - "Merge pull request"
+  groups:
+    - title: "🚀 新功能 (Features)"
+      regexp: '^.*?feat(\([[:word:]]+\))??!?:.+$'
+      order: 0
+    - title: "🐛 问题修复 (Bug Fixes)"
+      regexp: '^.*?fix(\([[:word:]]+\))??!?:.+$'
+      order: 1
+    - title: "⚡ 性能优化 (Performance)"
+      regexp: '^.*?perf(\([[:word:]]+\))??!?:.+$'
+      order: 2
+    - title: "📦 其他变更 (Others)"
+      order: 999
+
+release:
+  # 自定义 Release 标题（默认是 Tag 名，比如 v0.1.0）
+  name_template: "{{.ProjectName}} {{.Tag}}"
+
+  # 顶部说明（支持 Markdown）
+  header: |
+    ## cfgmerge {{ .Tag }} 发布说明
+    感谢使用 `cfgmerge`！本次更新包含以下内容：
+
+  # 底部固定说明（比如放快速安装命令）
+  footer: |
+    ---
+    ### 快速安装
+    下载对应系统的压缩包并解压到 `/usr/local/bin`：
+    ```bash
+    tar -xzf cfgmerge_{{ .Version }}_linux_amd64.tar.gz
+    sudo mv cfgmerge /usr/local/bin/
+    ```
+    查看完整文档请访问 [README](https://github.com/yejifeng/cfgmerge#readme)。
 
