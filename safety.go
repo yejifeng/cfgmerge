@@ -27,11 +27,15 @@ func hasGroupOrWorldWritable(mode fs.FileMode) bool {
 }
 
 // verifyBinarySecurity 对外部可执行文件执行统一安全校验：
-// 1. 必须是普通文件且禁止符号链接；
-// 2. 禁止组可写或全局可写；
-// 3. 文件属主必须为 root (uid 0) 或当前有效用户 (euid)；
-// 4. 所在目录必须为真实目录且禁止组/全局可写（sticky 目录除外，防止目录级替换劫持）。
+// 1. 必须是绝对路径（相对路径会触发 exec.LookPath 二次解析，绕过本校验）；
+// 2. 必须是普通文件且禁止符号链接；
+// 3. 禁止组可写或全局可写；
+// 4. 文件属主必须为 root (uid 0) 或当前有效用户 (euid)；
+// 5. 所在目录必须为真实目录且禁止组/全局可写（sticky 目录除外，防止目录级替换劫持）。
 func verifyBinarySecurity(path string) error {
+	if !filepath.IsAbs(path) {
+		return errors.New("binary path must be absolute")
+	}
 	linfo, err := os.Lstat(path)
 	if err != nil {
 		return err
@@ -66,6 +70,8 @@ func verifyBinarySecurity(path string) error {
 }
 
 // resolveToolBin 优先校验绝对路径工具，不可用或校验不通过时按顺序扫描 PATH 寻找首个安全候选。
+// 仅接受绝对 PATH 目录：相对目录（如 "."）会产生无分隔符候选名，exec.Command 会再次经
+// LookPath 解析并可能选中先前被拒绝的同名二进制，绕过安全校验。
 // 若绝对路径与 PATH 均无可用安全二进制，则返回空字符串而不是回退到不安全路径。
 func resolveToolBin(absolute, name string) string {
 	if _, err := os.Stat(absolute); err == nil {
@@ -76,7 +82,7 @@ func resolveToolBin(absolute, name string) string {
 	}
 
 	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
-		if dir == "" {
+		if dir == "" || !filepath.IsAbs(dir) {
 			continue
 		}
 		candidate := filepath.Join(dir, name)

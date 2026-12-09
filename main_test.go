@@ -245,6 +245,24 @@ func TestResolveToolBinWritableAndSymlinkRejected(t *testing.T) {
 	}
 }
 
+// TestRelativeBinaryPathRejected 验证相对二进制路径与相对 PATH 条目被拒绝：
+// 无分隔符候选名（如 "." 目录中的 "diff"）会被 exec.Command 经 LookPath 二次解析，
+// 可能选中先前被安全校验拒绝的同名二进制，绕过校验。
+func TestRelativeBinaryPathRejected(t *testing.T) {
+	if err := verifyBinarySecurity("relative/tool"); err == nil || !strings.Contains(err.Error(), "absolute") {
+		t.Errorf("expected relative binary path rejection, got: %v", err)
+	}
+
+	t.Setenv("PATH", ".")
+	var resolved string
+	_ = captureStderr(t, func() {
+		resolved = resolveToolBin("/nonexistent/cfgmerge_tool_relpath", "cfgmerge_tool_relpath")
+	})
+	if resolved != "" {
+		t.Errorf("expected relative PATH entries to be ignored, got %q", resolved)
+	}
+}
+
 // TestMakeBackupRootIsolatedFromDest 验证备份目录与目标目录隔离。
 func TestMakeBackupRootIsolatedFromDest(t *testing.T) {
 	dest := "/srv/app/config"
