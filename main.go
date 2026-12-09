@@ -46,6 +46,7 @@ const (
 	maxInputLineLen     = 4096                    // 单行交互输入的最大长度上限，防止恶意长行耗尽内存
 	pagerSizeRefreshRow = 16                      // 每输出 16 行刷新一次终端尺寸，减少频繁 ioctl 系统调用
 	copyBufSize         = 64 * 1024               // 文件流拷贝与扫描缓冲区的基准容量
+	maxHashFileBytes    = 512 * 1024 * 1024       // 单文件全量 SHA-256 上限；超限时拒绝哈希，由调用方降级为差异处理，防止巨型文件长时间阻塞 IO
 	defaultBackupBase   = "/var/backups/cfgmerge" // 默认独立备份根目录，避免污染 destRoot 目标树
 )
 

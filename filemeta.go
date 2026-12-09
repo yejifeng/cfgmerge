@@ -265,6 +265,8 @@ func openRegularFile(path string) (*os.File, error) {
 }
 
 // sha256File 计算普通文件的 SHA-256 摘要并返回小写十六进制字符串。
+// 读取量受 maxHashFileBytes 限制：超限文件返回错误，调用方按“无法判同”降级为差异处理，
+// 避免巨型文件在比较、预览与审批绑定阶段重复全量读取。
 func sha256File(path string) (string, error) {
 	f, err := openRegularFile(path)
 	if err != nil {
@@ -273,8 +275,13 @@ func sha256File(path string) (string, error) {
 	defer f.Close()
 
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	// 多读取 1 字节用于检测读取期间文件增长超出哈希上限。
+	n, err := io.CopyN(h, f, maxHashFileBytes+1)
+	if err != nil && err != io.EOF {
 		return "", err
+	}
+	if n > maxHashFileBytes {
+		return "", fmt.Errorf("file exceeds hash size limit (%d bytes): %s", maxHashFileBytes, path)
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }

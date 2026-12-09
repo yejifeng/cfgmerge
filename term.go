@@ -107,6 +107,7 @@ func (s *termSession) close() {
 	})
 	s.restoreTerminal()
 	s.cleanupAll()
+	cleanupActiveTemps()
 	s.removeMergeTmpDirIfEmpty()
 }
 
@@ -209,17 +210,54 @@ func (s *termSession) cleanupAll() {
 	s.pendingTmp = ""
 }
 
+// 写盘过程中的临时文件（.cfgmerge.tmp.*、.cfgmerge.link.*、符号链接内容快照）
+// 在创建时登记于此。信号中断经 abortWithMessage 直接 os.Exit，正常 defer 清理不会执行，
+// 必须在退出前对登记路径统一清扫，避免半写文件遗留在目标/备份目录。
+var (
+	activeTempMu sync.Mutex
+	activeTemps  = make(map[string]struct{})
+)
+
+// registerActiveTemp 登记一个待清理的临时文件路径。
+func registerActiveTemp(path string) {
+	if path == "" {
+		return
+	}
+	activeTempMu.Lock()
+	activeTemps[path] = struct{}{}
+	activeTempMu.Unlock()
+}
+
+// unregisterActiveTemp 在临时文件被 Rename 或删除后注销登记。
+func unregisterActiveTemp(path string) {
+	activeTempMu.Lock()
+	delete(activeTemps, path)
+	activeTempMu.Unlock()
+}
+
+// cleanupActiveTemps 删除所有尚未注销的临时文件。
+func cleanupActiveTemps() {
+	activeTempMu.Lock()
+	defer activeTempMu.Unlock()
+	for p := range activeTemps {
+		_ = os.Remove(p)
+		delete(activeTemps, p)
+	}
+}
+
 // abortWithMessage 使用 exitOnce 保证信号处理与输入中止路径并发触发时不会重入或乱序退出。
 // 先执行终端恢复与临时文件清理，再将中止提示写入标准错误（stderr）并退出，
 // 避免中止信息污染标准输出（stdout）或在重定向/管道场景下与正常输出混杂。
 func (s *termSession) abortWithMessage(msg string, code int) {
 	if s == nil {
+		cleanupActiveTemps()
 		fmt.Fprintln(os.Stderr, msg)
 		os.Exit(code)
 	}
 	s.exitOnce.Do(func() {
 		s.disableRawInput()
 		s.cleanupAll()
+		cleanupActiveTemps()
 		s.removeMergeTmpDirIfEmpty()
 		// 中止/异常中断说明属于诊断与终止提示，统一输出到 stderr 以保持 stdout 整洁。
 		fmt.Fprintln(os.Stderr, msg)

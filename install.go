@@ -102,8 +102,11 @@ func installSymlinkEntry(rootDir, src, dst string, expect installExpect, exists 
 		if terr != nil {
 			return terr
 		}
-		if err := os.Rename(tmpLinkPath, dst); err != nil {
+		defer func() {
+			unregisterActiveTemp(tmpLinkPath)
 			_ = os.Remove(tmpLinkPath)
+		}()
+		if err := os.Rename(tmpLinkPath, dst); err != nil {
 			return fmt.Errorf("replace destination with symlink: %w", err)
 		}
 	} else {
@@ -166,7 +169,7 @@ func installRegularEntry(rootDir, src, dst string, srcLstat fs.FileInfo, origMet
 // installFileWithOptions 先备份已有目标（若存在），再将暂存普通文件或符号链接安装到目标路径。
 // expect 为交互菜单出现前采集的源条目指纹；安装时类型或内容不符即拒绝，防止审批绕过。
 func installFileWithOptions(src, dst, destRoot, backupRoot string, stripSpecialBits bool, expect installExpect) error {
-	if err := ensureParentDir(destRoot, filepath.Dir(dst), 0o755); err != nil {
+	if err := ensureParentDir(destRoot, filepath.Dir(dst), 0o700); err != nil {
 		return err
 	}
 
@@ -216,6 +219,7 @@ func createTempSymlink(rootDir, dir, target string) (string, error) {
 			}
 			return "", err
 		}
+		registerActiveTemp(p)
 		return p, nil
 	}
 	return "", fmt.Errorf("cannot create temp symlink in %s after 10 attempts", dir)
@@ -262,6 +266,9 @@ func snapshotSymlinkTarget(src, snapPath string) error {
 	if err != nil {
 		return fmt.Errorf("create snapshot %s: %w", snapPath, err)
 	}
+	// 快照成功保留时仅注销登记；中断/失败路径统一由登记表与显式 Remove 清理。
+	registerActiveTemp(snapPath)
+	defer unregisterActiveTemp(snapPath)
 	// 多读取 1 字节用于判断快照写入过程中目标文件是否超出大小上限。
 	written, err := io.CopyN(out, in, maxSymlinkSnapBytes+1)
 	if err != nil && err != io.EOF {
@@ -360,7 +367,9 @@ func copyRegularFile(rootDir, src, dst string, mode fs.FileMode, expectSrc os.Fi
 		return chownOK, err
 	}
 	tmpPath := tmp.Name()
+	registerActiveTemp(tmpPath)
 	defer func() {
+		unregisterActiveTemp(tmpPath)
 		_ = os.Remove(tmpPath)
 	}()
 
