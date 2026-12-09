@@ -37,7 +37,7 @@ brews:
   - name: cfgmerge
     repository:
       owner: yejifeng
-      name: homebrew-tools
+      name: homebrew-x
       branch: main
       token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
     directory: Formula
@@ -89,7 +89,7 @@ release:
     ### 快速安装
     **macOS / Linux (Homebrew)**：
     ```bash
-    brew install yejifeng/tools/cfgmerge
+    brew install yejifeng/x/cfgmerge
     ```
     查看完整文档请访问 [README](https://github.com/yejifeng/cfgmerge#readme)。
 

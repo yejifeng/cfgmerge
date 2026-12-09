@@ -33,7 +33,7 @@
 ### 方式一：Homebrew（推荐 macOS / Linux 用户）
 自动安装 `cfgmerge` 及所需的 `diffutils`（`diff` / `sdiff`）依赖：
 ```bash
-brew install yejifeng/tools/cfgmerge
+brew install yejifeng/x/cfgmerge
 ```
 
 ### 方式二：下载预编译二进制文件（推荐 FreeBSD / Linux 服务器）
