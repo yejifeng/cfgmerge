@@ -52,8 +52,13 @@ func installSymlinkEntry(src, dst string, exists bool) error {
 			_ = os.Remove(tmpLinkPath)
 			return fmt.Errorf("replace destination with symlink: %w", err)
 		}
-	} else if err := os.Symlink(target, dst); err != nil {
-		return err
+	} else {
+		if err := checkDirEntry(filepath.Dir(dst), false); err != nil {
+			return fmt.Errorf("destination directory changed or unsafe: %w", err)
+		}
+		if err := os.Symlink(target, dst); err != nil {
+			return err
+		}
 	}
 	fmt.Printf("  -> Installed symlink: %s -> %s\n", dst, sanitizeText(target))
 	return nil
@@ -66,12 +71,14 @@ func installRegularEntry(src, dst string, srcLstat fs.FileInfo, origMeta fileMod
 		return fmt.Errorf("refusing to install special file (mode %s)", srcLstat.Mode().String())
 	}
 
-	// 覆盖已有文件时继承原文件的权限位（按需剥离特权位）；新建文件时使用暂存文件权限位并告警高风险写权限。
+	// 覆盖已有文件时继承原文件的权限位（按需剥离特权位）；新建文件时使用暂存文件权限位，
+	// 组/全局可写位会带来多用户主机上的提权面，统一剥离并明确告警。
 	finalMode := permBits(srcLstat.Mode(), stripSpecialBits)
 	if origMeta.valid {
 		finalMode = permBits(origMeta.mode, stripSpecialBits)
 	} else if hasGroupOrWorldWritable(finalMode) {
-		fmt.Fprintf(os.Stderr, "  -> Warning: installing group/world-writable file (mode %s) from staged: %s\n", modeOctal(finalMode), dst)
+		finalMode &^= 0o022
+		fmt.Fprintf(os.Stderr, "  -> Warning: stripped group/world-writable bits for new file (mode %s): %s\n", modeOctal(finalMode), dst)
 	}
 
 	if err := copyRegularFile(src, dst, finalMode, srcLstat); err != nil {
@@ -125,6 +132,10 @@ func installFileWithOptions(src, dst, destRoot, backupRoot string, stripSpecialB
 
 // createTempSymlink 在指定目录生成随机后缀的临时符号链接，用于安全原子替换已有条目。
 func createTempSymlink(dir, target string) (string, error) {
+	// 创建前二次复查目标目录，收窄调用方校验与本函数写盘之间的 TOCTOU 窗口。
+	if err := checkDirEntry(dir, false); err != nil {
+		return "", fmt.Errorf("destination directory changed or unsafe: %w", err)
+	}
 	for i := 0; i < 10; i++ {
 		var b [8]byte
 		if _, err := rand.Read(b[:]); err != nil {
@@ -259,6 +270,11 @@ func copyRegularFile(src, dst string, mode fs.FileMode, expectSrc os.FileInfo) e
 		if ok1 && ok2 && (st1.Dev != st2.Dev || st1.Ino != st2.Ino || finfo.Size() != expectSrc.Size() || !finfo.ModTime().Equal(expectSrc.ModTime())) {
 			return fmt.Errorf("%s: changed during operation, refusing to copy", src)
 		}
+	}
+
+	// 写入前二次复查目标父目录，收窄早期校验与 CreateTemp/Rename 之间的 TOCTOU 窗口。
+	if err := checkDirEntry(filepath.Dir(dst), false); err != nil {
+		return fmt.Errorf("destination directory changed or unsafe: %w", err)
 	}
 
 	tmp, err := os.CreateTemp(filepath.Dir(dst), ".cfgmerge.tmp.*")

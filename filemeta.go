@@ -123,8 +123,9 @@ func isPlainTextFileWithInfo(path string, info fs.FileInfo) bool {
 	defer f.Close()
 
 	if info.Size() <= fullTextCheckMax {
-		data, err := io.ReadAll(f)
-		if err != nil {
+		// Lstat 大小可能已过期，读取上限多取 1 字节以检测并拒绝读取期间增长超限的文件。
+		data, err := io.ReadAll(io.LimitReader(f, fullTextCheckMax+1))
+		if err != nil || int64(len(data)) > fullTextCheckMax {
 			return false
 		}
 		return validateTextSample(data, true)

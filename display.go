@@ -70,11 +70,17 @@ func printHashInfoWithMeta(label, path string, meta *fileInspectMeta) {
 		}
 		defer f.Close()
 		fmt.Printf("  size   : %d\n", finfo.Size())
+		// 与快照路径保持一致的大小上限，防止超大目标长时间阻塞预览；超限时明确标注截断。
 		h := sha256.New()
-		if _, cerr := io.Copy(h, f); cerr != nil {
+		n, cerr := io.CopyN(h, f, maxSymlinkSnapBytes+1)
+		if cerr != nil && cerr != io.EOF {
 			fmt.Printf("  sha256 : error (%v)\n", cerr)
 		} else {
-			fmt.Printf("  sha256 : %s\n", hex.EncodeToString(h.Sum(nil)))
+			sum := hex.EncodeToString(h.Sum(nil))
+			if n > maxSymlinkSnapBytes {
+				sum += fmt.Sprintf(" (truncated at %d bytes)", maxSymlinkSnapBytes)
+			}
+			fmt.Printf("  sha256 : %s\n", sum)
 		}
 		return
 	}
@@ -193,6 +199,11 @@ func showColorDiffWithPager(oldFile, newFile string, pager *linePager) {
 		fmt.Fprintf(os.Stderr, "Error running diff (%s vs %s): trusted diff binary unavailable\n", sanitizeText(oldFile), sanitizeText(newFile))
 		return
 	}
+	// 执行前二次校验，收窄 init 阶段校验与真正 exec 之间的 TOCTOU 窗口。
+	if err := verifyBinarySecurity(diffBin, false); err != nil {
+		fmt.Fprintf(os.Stderr, "Error running diff (%s vs %s): trusted diff binary check failed: %v\n", sanitizeText(oldFile), sanitizeText(newFile), err)
+		return
+	}
 	cmd := exec.Command(diffBin, "-u", "--", oldFile, newFile)
 	var stderrBuf bytes.Buffer
 	cmd.Stderr = &stderrBuf
@@ -252,6 +263,11 @@ func showColorDiffWithPager(oldFile, newFile string, pager *linePager) {
 func runSdiffMerge(oldFile, newFile string, session *termSession) (string, bool) {
 	if sdiffBin == "" {
 		fmt.Fprintf(os.Stderr, "  -> sdiff merge unavailable: trusted sdiff binary not found\n")
+		return "", false
+	}
+	// 执行前二次校验，收窄 init 阶段校验与真正 exec 之间的 TOCTOU 窗口。
+	if err := verifyBinarySecurity(sdiffBin, false); err != nil {
+		fmt.Fprintf(os.Stderr, "  -> sdiff merge unavailable: trusted sdiff binary check failed: %v\n", err)
 		return "", false
 	}
 	tmpDir, err := session.ensureMergeTmpDir()
