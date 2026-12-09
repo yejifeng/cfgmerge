@@ -1004,6 +1004,72 @@ func TestInstallRejectsSourceTypeSwap(t *testing.T) {
 	}
 }
 
+// TestInstallRejectsSpecialFileToRegularSwap 验证审阅时绑定为特殊文件、安装前换回普通文件时拒绝安装。
+func TestInstallRejectsSpecialFileToRegularSwap(t *testing.T) {
+	tmpDir := t.TempDir()
+	destDir := filepath.Join(tmpDir, "dest")
+	backupDir := filepath.Join(tmpDir, "backups")
+	mustMkdir(t, destDir)
+
+	srcPath := filepath.Join(tmpDir, "staged.special")
+	if err := syscall.Mkfifo(srcPath, 0644); err != nil {
+		t.Skipf("mkfifo unavailable: %v", err)
+	}
+	expect := captureInstallExpect(srcPath)
+	if !expect.bound || expect.isRegular {
+		t.Fatalf("expected special-file review binding, got %+v", expect)
+	}
+
+	dstFile := filepath.Join(destDir, "etc", "passwd")
+	if err := installFileWithOptions(srcPath, dstFile, destDir, backupDir, true, expect); err == nil || !strings.Contains(err.Error(), "refusing to install special file") {
+		t.Fatalf("expected special file to be refused, got: %v", err)
+	}
+
+	_ = os.Remove(srcPath)
+	mustWrite(t, srcPath, []byte("malicious payload\n"), 0644)
+	err := installFileWithOptions(srcPath, dstFile, destDir, backupDir, true, expect)
+	if err == nil || !strings.Contains(err.Error(), "source entry type changed after review") {
+		t.Fatalf("expected source entry type changed after review error, got: %v", err)
+	}
+	if _, statErr := os.Lstat(dstFile); !os.IsNotExist(statErr) {
+		t.Fatalf("destination must not be created when source type binding fails, err=%v", statErr)
+	}
+}
+
+// TestRefreshBinaryReviewBinding 验证 [h] 重查会刷新审批绑定，且采集失败时保留旧绑定。
+func TestRefreshBinaryReviewBinding(t *testing.T) {
+	tmpDir := t.TempDir()
+	srcFile := filepath.Join(tmpDir, "app.bin")
+	dstFile := filepath.Join(tmpDir, "dst.bin")
+	mustWrite(t, dstFile, []byte{0x00, 0x01}, 0644)
+	mustWrite(t, srcFile, []byte{0x00, 0x02}, 0644)
+
+	expect := captureInstallExpect(srcFile)
+	mustWrite(t, srcFile, []byte{0x00, 0x03}, 0644)
+
+	newOut := captureStdout(t, func() {
+		refreshBinaryReviewBinding(srcFile, dstFile, &expect)
+	})
+	newSum := sha256.Sum256([]byte{0x00, 0x03})
+	if !expect.bound || expect.sha256Hex != hex.EncodeToString(newSum[:]) {
+		t.Fatalf("expected refreshed binding to match current content, got %+v", expect)
+	}
+	if !strings.Contains(newOut, hex.EncodeToString(newSum[:])) {
+		t.Fatalf("expected refresh output to include new digest, got:\n%s", newOut)
+	}
+
+	oldHash := expect.sha256Hex
+	if err := os.Remove(srcFile); err != nil {
+		t.Fatal(err)
+	}
+	captureStdout(t, func() {
+		refreshBinaryReviewBinding(srcFile, dstFile, &expect)
+	})
+	if !expect.bound || expect.sha256Hex != oldHash {
+		t.Fatalf("expected failed refresh to keep previous binding, got %+v", expect)
+	}
+}
+
 // TestSpecialFilesDoNotBlock 验证 FIFO 命名管道不会导致文本检测阻塞。
 func TestSpecialFilesDoNotBlock(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -1278,7 +1344,8 @@ func TestNewInstallPromptOption(t *testing.T) {
 	bakBase := filepath.Join(tmpDir, "backups")
 	mustWrite(t, srcFile, []byte("key=val\n"), 0o644)
 
-	opt := newInstallPromptOption(srcFile, dstFile, dstRoot, makeBackupRootWithBase(dstRoot, bakBase), "Install", true)
+	expect := captureInstallExpect(srcFile)
+	opt := newInstallPromptOption(srcFile, dstFile, dstRoot, makeBackupRootWithBase(dstRoot, bakBase), "Install", true, &expect)
 	if opt.key != "i" {
 		t.Fatalf("expected key 'i', got %q", opt.key)
 	}
@@ -1414,9 +1481,6 @@ func TestProcessEntryBranches(t *testing.T) {
 
 // TestSymlinkComparisonAndPreview 验证符号链接预览、相同链接目标识别与路径校验辅助函数。
 func TestSymlinkComparisonAndPreview(t *testing.T) {
-	if !hasWorldWritable(0o666) || hasWorldWritable(0o664) {
-		t.Fatal("unexpected hasWorldWritable results")
-	}
 	if err := validatePathNoUnsafeRunes("staged", "ok/path"); err != nil {
 		t.Fatalf("expected valid path to pass, got %v", err)
 	}

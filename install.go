@@ -16,12 +16,13 @@ import (
 // maxSymlinkSnapBytes 限制符号链接目标快照的最大字节数，防止超大目标拖垮备份或耗尽磁盘。
 var maxSymlinkSnapBytes int64 = 16 * 1024 * 1024
 
-// installExpect 绑定交互菜单出现前用户已审阅的源条目特征（类型 + 内容指纹）。
+// installExpect 绑定交互菜单出现前用户已审阅的源条目特征（普通文件/符号链接/特殊文件类型 + 内容指纹）。
 // 安装时若源内容或类型与审阅时不一致则拒绝安装，防止预览与写盘之间的审批绕过。
 // bound 为 false 表示未建立绑定（如 sdiff 合并产物安装或预览阶段读取失败）。
 type installExpect struct {
 	bound         bool
 	isSymlink     bool
+	isRegular     bool
 	sha256Hex     string
 	symlinkTarget string
 }
@@ -34,24 +35,34 @@ func captureInstallExpect(src string) installExpect {
 		fmt.Fprintf(os.Stderr, "  -> Warning: cannot bind install review for %s: %v\n", src, err)
 		return installExpect{}
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		target, rerr := os.Readlink(src)
-		if rerr != nil {
-			fmt.Fprintf(os.Stderr, "  -> Warning: cannot bind install review for %s: %v\n", src, rerr)
+	return captureInstallExpectWithMeta(newFileInspectMeta(src, info))
+}
+
+// captureInstallExpectWithMeta 基于已获取的元信息快照构建审批绑定，复用其中的
+// Readlink / SHA-256 缓存，确保绑定值与用户刚看到的类型和摘要完全一致。
+// meta 为 nil 或指纹采集失败时返回零值（未绑定）。
+func captureInstallExpectWithMeta(meta *fileInspectMeta) installExpect {
+	if meta == nil || meta.info == nil {
+		return installExpect{}
+	}
+	if meta.info.Mode()&os.ModeSymlink != 0 {
+		target, err := meta.ensureReadlink()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "  -> Warning: cannot bind install review for %s: %v\n", meta.path, err)
 			return installExpect{}
 		}
 		return installExpect{bound: true, isSymlink: true, symlinkTarget: target}
 	}
-	if !info.Mode().IsRegular() {
-		// 特殊文件会在安装阶段被拒绝，无需内容指纹。
-		return installExpect{bound: true}
+	if !meta.info.Mode().IsRegular() {
+		// 特殊文件内容不可读，仅绑定“非常规文件”类型：安装阶段变为普通文件即拒绝。
+		return installExpect{bound: true, isRegular: false}
 	}
-	sum, herr := sha256File(src)
-	if herr != nil {
-		fmt.Fprintf(os.Stderr, "  -> Warning: cannot bind install review for %s: %v\n", src, herr)
+	sum, err := meta.ensureSHA256()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "  -> Warning: cannot bind install review for %s: %v\n", meta.path, err)
 		return installExpect{}
 	}
-	return installExpect{bound: true, sha256Hex: sum}
+	return installExpect{bound: true, isRegular: true, sha256Hex: sum}
 }
 
 // backupExistingEntry 将已存在的目标文件或符号链接备份到隔离备份目录中，并返回原有文件元数据。
@@ -164,6 +175,9 @@ func installFileWithOptions(src, dst, destRoot, backupRoot string, stripSpecialB
 		return err
 	}
 	if expect.bound && expect.isSymlink != (srcLstat.Mode()&os.ModeSymlink != 0) {
+		return fmt.Errorf("source entry type changed after review, refusing to install: %s", src)
+	}
+	if expect.bound && expect.isRegular != srcLstat.Mode().IsRegular() {
 		return fmt.Errorf("source entry type changed after review, refusing to install: %s", src)
 	}
 

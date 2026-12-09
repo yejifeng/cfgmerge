@@ -21,11 +21,6 @@ var (
 	sdiffBin = resolveToolBin("/usr/bin/sdiff", "sdiff")
 )
 
-// hasWorldWritable 判断权限位是否包含全局可写 (0002)。
-func hasWorldWritable(mode fs.FileMode) bool {
-	return mode.Perm()&0o002 != 0
-}
-
 // hasGroupOrWorldWritable 判断权限位是否包含组可写或全局可写 (0022)。
 func hasGroupOrWorldWritable(mode fs.FileMode) bool {
 	return mode.Perm()&0o022 != 0
@@ -33,10 +28,10 @@ func hasGroupOrWorldWritable(mode fs.FileMode) bool {
 
 // verifyBinarySecurity 对外部可执行文件执行统一安全校验：
 // 1. 必须是普通文件且禁止符号链接；
-// 2. 禁止组可写或全局可写（绝对路径仅全局可写时允许告警后继续评估）；
+// 2. 禁止组可写或全局可写；
 // 3. 文件属主必须为 root (uid 0) 或当前有效用户 (euid)；
 // 4. 所在目录必须为真实目录且禁止组/全局可写（sticky 目录除外，防止目录级替换劫持）。
-func verifyBinarySecurity(path string, allowWorldWarnOnAbs bool) error {
+func verifyBinarySecurity(path string) error {
 	linfo, err := os.Lstat(path)
 	if err != nil {
 		return err
@@ -48,11 +43,7 @@ func verifyBinarySecurity(path string, allowWorldWarnOnAbs bool) error {
 		return fmt.Errorf("not a regular file (mode %s)", linfo.Mode().String())
 	}
 	if hasGroupOrWorldWritable(linfo.Mode()) {
-		if allowWorldWarnOnAbs && !hasGroupOrWorldWritable(linfo.Mode()&^0o002) && hasWorldWritable(linfo.Mode()) {
-			fmt.Fprintf(os.Stderr, "Warning: %s is world-writable\n", path)
-		} else {
-			return errors.New("group/world-writable binary, possible PATH hijack")
-		}
+		return errors.New("group/world-writable binary, possible PATH hijack")
 	}
 	if st, ok := linfo.Sys().(*syscall.Stat_t); ok {
 		euid := uint32(os.Geteuid())
@@ -78,7 +69,7 @@ func verifyBinarySecurity(path string, allowWorldWarnOnAbs bool) error {
 // 若绝对路径与 PATH 均无可用安全二进制，则返回空字符串而不是回退到不安全路径。
 func resolveToolBin(absolute, name string) string {
 	if _, err := os.Stat(absolute); err == nil {
-		if vErr := verifyBinarySecurity(absolute, true); vErr == nil {
+		if vErr := verifyBinarySecurity(absolute); vErr == nil {
 			return absolute
 		}
 		fmt.Fprintf(os.Stderr, "Warning: %s (%s) failed security check, searching PATH\n", name, absolute)
@@ -100,7 +91,7 @@ func resolveToolBin(absolute, name string) string {
 		if !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
 			continue
 		}
-		if vErr := verifyBinarySecurity(candidate, false); vErr != nil {
+		if vErr := verifyBinarySecurity(candidate); vErr != nil {
 			fmt.Fprintf(os.Stderr, "Warning: refusing %s from PATH (%s): %v\n", name, candidate, vErr)
 			continue
 		}

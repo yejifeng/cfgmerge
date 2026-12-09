@@ -62,34 +62,49 @@ func runInstallAction(srcFile, dstFile, destRoot, backupRoot, verb string, strip
 
 // handleNewFilePrompt 处理新增文件的交互确认。
 func handleNewFilePrompt(srcFile, dstFile, destRoot, backupRoot string, session *termSession) promptResult {
+	expect := captureInstallExpect(srcFile)
 	return runPromptLoop(
 		"Action: [i]nstall new file  [s]kip  [q]uit > ",
 		"Invalid input. Please enter i, s, or q.",
 		session,
 		[]promptOption{
-			newInstallPromptOption(srcFile, dstFile, destRoot, backupRoot, "Install", true),
+			newInstallPromptOption(srcFile, dstFile, destRoot, backupRoot, "Install", true, &expect),
 		},
 	)
 }
 
 // handleBinaryPrompt 处理二进制差异文件的交互确认与哈希重查。
 func handleBinaryPrompt(srcFile, dstFile, destRoot, backupRoot string, session *termSession) promptResult {
+	expect := captureInstallExpect(srcFile)
 	return runPromptLoop(
 		"Action: [i]nstall overwrite  [h]ash again  [s]kip  [q]uit > ",
 		"Invalid input. Please enter i, h, s, or q.",
 		session,
 		[]promptOption{
-			newInstallPromptOption(srcFile, dstFile, destRoot, backupRoot, "Update", true),
+			newInstallPromptOption(srcFile, dstFile, destRoot, backupRoot, "Update", true, &expect),
 			{
 				key: "h",
 				handler: func() (promptResult, bool) {
-					// 传 nil 元信息强制重新 Lstat / Readlink / 哈希，确保“再次哈希”反映当前磁盘内容而非首次对比缓存。
-					printBinaryComparisonWithMeta(dstFile, srcFile, nil, nil)
+					refreshBinaryReviewBinding(srcFile, dstFile, &expect)
 					return promptContinue, false
 				},
 			},
 		},
 	)
+}
+
+// refreshBinaryReviewBinding 重新 Lstat / 哈希并展示当前内容，同时把审批绑定刷新为
+// 与展示同源的元信息快照，使用户在 [h] 后确认的摘要即后续安装校验的指纹。
+// 采集失败时保留旧绑定：旧绑定仍只放行最初审阅过的内容，避免退化为无绑定安装。
+func refreshBinaryReviewBinding(srcFile, dstFile string, expect *installExpect) {
+	var srcMeta *fileInspectMeta
+	if info, err := os.Lstat(srcFile); err == nil {
+		srcMeta = newFileInspectMeta(srcFile, info)
+	}
+	printBinaryComparisonWithMeta(dstFile, srcFile, nil, srcMeta)
+	if refreshed := captureInstallExpectWithMeta(srcMeta); refreshed.bound {
+		*expect = refreshed
+	}
 }
 
 // previewAndConfirmMergedFile 展示合并后临时文件与目标文件的差异，并询问用户是否安装。
@@ -134,12 +149,13 @@ func handleMergeAction(srcFile, dstFile, destRoot, backupRoot string, dryRun boo
 
 // handleTextDiffPrompt 处理文本差异文件的交互动作（覆盖、sdiff 合并、重看 diff、跳过、退出）。
 func handleTextDiffPrompt(srcFile, dstFile, destRoot, backupRoot string, dryRun bool, session *termSession) promptResult {
+	expect := captureInstallExpect(srcFile)
 	return runPromptLoop(
 		"Action: [i]nstall overwrite  [m]erge (sdiff)  [d]iff again  [s]kip  [q]uit > ",
 		"Invalid input. Please enter i, m, d, s, or q.",
 		session,
 		[]promptOption{
-			newInstallPromptOption(srcFile, dstFile, destRoot, backupRoot, "Update", true),
+			newInstallPromptOption(srcFile, dstFile, destRoot, backupRoot, "Update", true, &expect),
 			{
 				key: "m",
 				handler: func() (promptResult, bool) {
@@ -158,13 +174,12 @@ func handleTextDiffPrompt(srcFile, dstFile, destRoot, backupRoot string, dryRun 
 }
 
 // newInstallPromptOption 构造触发文件安装并在完成后推进至下一条目的交互选项。
-// 在菜单展示时即采集源指纹，把用户思考时间纳入审批绑定窗口，防止审阅后替换源内容。
-func newInstallPromptOption(srcFile, dstFile, destRoot, backupRoot, verb string, stripSpecialBits bool) promptOption {
-	expect := captureInstallExpect(srcFile)
+// expect 指向调用方在菜单展示时采集的审批绑定，重查类动作（如 [h]）可经该指针刷新指纹。
+func newInstallPromptOption(srcFile, dstFile, destRoot, backupRoot, verb string, stripSpecialBits bool, expect *installExpect) promptOption {
 	return promptOption{
 		key: "i",
 		handler: func() (promptResult, bool) {
-			runInstallAction(srcFile, dstFile, destRoot, backupRoot, verb, stripSpecialBits, expect)
+			runInstallAction(srcFile, dstFile, destRoot, backupRoot, verb, stripSpecialBits, *expect)
 			return promptNextFile, true
 		},
 	}

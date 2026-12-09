@@ -200,7 +200,7 @@ func showColorDiffWithPager(oldFile, newFile string, pager *linePager) {
 		return
 	}
 	// 执行前二次校验，收窄 init 阶段校验与真正 exec 之间的 TOCTOU 窗口。
-	if err := verifyBinarySecurity(diffBin, false); err != nil {
+	if err := verifyBinarySecurity(diffBin); err != nil {
 		fmt.Fprintf(os.Stderr, "Error running diff (%s vs %s): trusted diff binary check failed: %v\n", sanitizeText(oldFile), sanitizeText(newFile), err)
 		return
 	}
@@ -266,7 +266,7 @@ func runSdiffMerge(oldFile, newFile string, session *termSession) (string, bool)
 		return "", false
 	}
 	// 执行前二次校验，收窄 init 阶段校验与真正 exec 之间的 TOCTOU 窗口。
-	if err := verifyBinarySecurity(sdiffBin, false); err != nil {
+	if err := verifyBinarySecurity(sdiffBin); err != nil {
 		fmt.Fprintf(os.Stderr, "  -> sdiff merge unavailable: trusted sdiff binary check failed: %v\n", err)
 		return "", false
 	}
