@@ -1,5 +1,10 @@
 # cfgmerge
 
+[![GitHub Release](https://img.shields.io/github/v/release/yejifeng/cfgmerge?style=flat-square&color=blue)](https://github.com/yejifeng/cfgmerge/releases)
+[![Release Status](https://img.shields.io/github/actions/workflow/status/yejifeng/cfgmerge/release.yaml?style=flat-square)](https://github.com/yejifeng/cfgmerge/actions/workflows/release.yaml)
+[![Go Version](https://img.shields.io/github/go-mod/go-version/yejifeng/cfgmerge?style=flat-square)](https://go.dev/)
+[![License](https://img.shields.io/github/license/yejifeng/cfgmerge?style=flat-square&color=green)](https://github.com/yejifeng/cfgmerge/blob/main/LICENSE)
+
 一个交互式配置文件合并/部署工具，用 Go 编写。它将一个“暂存目录”（staged directory，通常是你维护的服务器配置 Git 仓库）中的文件，逐一与目标根目录（默认 `/`）下的对应文件进行比对，并以交互方式完成安装、覆盖或并排合并。特别适合 FreeBSD/Linux 服务器上管理 `/etc` 等系统配置的场景。
 
 ## 特性
